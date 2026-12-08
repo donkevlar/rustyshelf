@@ -552,6 +552,284 @@ impl Database {
 
         Ok(true)
     }
+
+    /// Save per-user Home shelves override (`users.extraData.homeShelvesByLibrary[libraryId]`).
+    pub async fn set_user_home_shelves(
+        &self,
+        user_id: &str,
+        library_id: &str,
+        home_shelves: Option<Value>,
+    ) -> AppResult<User> {
+        let mut user = self
+            .find_user_by_id(user_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+        let mut extra = if user.extra_data.is_object() {
+            user.extra_data.clone()
+        } else {
+            json!({})
+        };
+        let map = extra
+            .as_object_mut()
+            .unwrap()
+            .entry("homeShelvesByLibrary")
+            .or_insert_with(|| json!({}));
+        if !map.is_object() {
+            *map = json!({});
+        }
+        match home_shelves {
+            Some(v) => {
+                map.as_object_mut()
+                    .unwrap()
+                    .insert(library_id.to_string(), v);
+            }
+            None => {
+                map.as_object_mut().unwrap().remove(library_id);
+            }
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("UPDATE users SET extraData = ?, updatedAt = ? WHERE id = ?")
+            .bind(serde_json::to_string(&extra).unwrap())
+            .bind(&now)
+            .bind(user_id)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        user.extra_data = extra;
+        Ok(user)
+    }
+
+    /// Update library name and/or settings JSON (e.g. `homeShelves`, `epub3Folders`, `audiobooksOnly`).
+    pub async fn update_library_settings(
+        &self,
+        library_id: &str,
+        name: Option<&str>,
+        settings_patch: Option<&Value>,
+    ) -> AppResult<Option<rustyshelf_core::models::LibraryDto>> {
+        let Some(existing) = self.find_library_by_id(library_id).await? else {
+            return Ok(None);
+        };
+        let next_name = name
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name);
+        let mut next_settings = if existing.settings.is_object() {
+            existing.settings.clone()
+        } else {
+            json!({})
+        };
+        if let Some(patch_obj) = settings_patch.and_then(|v| v.as_object()) {
+            let target = next_settings.as_object_mut().unwrap();
+            for (k, v) in patch_obj {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("UPDATE libraries SET name = ?, settings = ?, updatedAt = ? WHERE id = ?")
+            .bind(next_name)
+            .bind(serde_json::to_string(&next_settings).unwrap())
+            .bind(&now)
+            .bind(library_id)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        self.find_library_by_id(library_id).await
+    }
+
+    /// Full personalized Home shelves resolver honoring:
+    /// user override (`homeShelvesByLibrary`) -> library `settings.homeShelves` -> default shelves.
+    pub async fn get_personalized_shelves_full(
+        &self,
+        library_id: &str,
+        user: &User,
+        include_collections: bool,
+        default_limit: i64,
+    ) -> AppResult<Vec<Value>> {
+        let Some(lib) = self.find_library_by_id(library_id).await? else {
+            return Ok(vec![]);
+        };
+        let allow_user_home = lib
+            .settings
+            .get("allowUserHomeShelves")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let user_shelves = if allow_user_home {
+            user.extra_data
+                .get("homeShelvesByLibrary")
+                .and_then(|m| m.get(library_id))
+                .and_then(|v| v.as_array())
+                .cloned()
+        } else {
+            None
+        };
+        let lib_shelves = lib
+            .settings
+            .get("homeShelves")
+            .and_then(|v| v.as_array())
+            .cloned();
+
+        let effective = user_shelves.or(lib_shelves).unwrap_or_else(|| {
+            vec![
+                json!({ "id": "continue-listening", "kind": "builtin", "enabled": true }),
+                json!({ "id": "recently-added", "kind": "builtin", "enabled": true }),
+                json!({ "id": "discover", "kind": "builtin", "enabled": true }),
+                json!({ "id": "listen-again", "kind": "builtin", "enabled": true }),
+                json!({ "id": "newest-authors", "kind": "builtin", "enabled": true }),
+            ]
+        });
+
+        let mut out = Vec::new();
+        for entry in effective {
+            if entry.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let kind = entry
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("builtin");
+            let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            let limit = entry
+                .get("limit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(default_limit)
+                .clamp(1, 50);
+
+            match kind {
+                "filter" => {
+                    let label = entry
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Filtered Books");
+                    let entities = self
+                        .get_books_for_custom_shelf(library_id, user, &entry)
+                        .await?;
+                    if !entities.is_empty() {
+                        out.push(json!({
+                            "id": id,
+                            "label": label,
+                            "labelStringKey": Value::Null,
+                            "type": "book",
+                            "entities": entities
+                        }));
+                    }
+                }
+                "collections" => {
+                    if include_collections {
+                        let cols = self.list_collections(library_id).await?;
+                        if !cols.is_empty() {
+                            out.push(json!({
+                                "id": id,
+                                "label": entry.get("label").and_then(|v| v.as_str()).unwrap_or("Collections"),
+                                "labelStringKey": "LabelCollections",
+                                "type": "collections",
+                                "entities": cols
+                            }));
+                        }
+                    }
+                }
+                _ => {
+                    // Built-in shelves
+                    match id {
+                        "continue-listening" => {
+                            let entities = self
+                                .get_books_for_custom_shelf(
+                                    library_id,
+                                    user,
+                                    &json!({ "limit": limit, "filter": { "progress": "in-progress" }, "sortBy": "addedAt", "sortDesc": true }),
+                                )
+                                .await?;
+                            if !entities.is_empty() {
+                                out.push(json!({
+                                    "id": "continue-listening",
+                                    "label": "Continue Listening",
+                                    "labelStringKey": "LabelContinueListening",
+                                    "type": "book",
+                                    "entities": entities
+                                }));
+                            }
+                        }
+                        "recently-added" => {
+                            let entities = self
+                                .get_books_for_custom_shelf(
+                                    library_id,
+                                    user,
+                                    &json!({ "limit": limit, "sortBy": "addedAt", "sortDesc": true }),
+                                )
+                                .await?;
+                            if !entities.is_empty() {
+                                out.push(json!({
+                                    "id": "recently-added",
+                                    "label": "Recently Added",
+                                    "labelStringKey": "LabelRecentlyAdded",
+                                    "type": "book",
+                                    "entities": entities
+                                }));
+                            }
+                        }
+                        "discover" => {
+                            let entities = self
+                                .get_books_for_custom_shelf(
+                                    library_id,
+                                    user,
+                                    &json!({ "limit": limit, "filter": { "progress": "not-started" }, "sortBy": "random" }),
+                                )
+                                .await?;
+                            if !entities.is_empty() {
+                                out.push(json!({
+                                    "id": "discover",
+                                    "label": "Discover",
+                                    "labelStringKey": "LabelDiscover",
+                                    "type": "book",
+                                    "entities": entities
+                                }));
+                            }
+                        }
+                        "listen-again" => {
+                            let entities = self
+                                .get_books_for_custom_shelf(
+                                    library_id,
+                                    user,
+                                    &json!({ "limit": limit, "filter": { "progress": "finished" }, "sortBy": "addedAt", "sortDesc": true }),
+                                )
+                                .await?;
+                            if !entities.is_empty() {
+                                out.push(json!({
+                                    "id": "listen-again",
+                                    "label": "Listen Again",
+                                    "labelStringKey": "LabelListenAgain",
+                                    "type": "book",
+                                    "entities": entities
+                                }));
+                            }
+                        }
+                        "newest-authors" => {
+                            let (authors, _) = self
+                                .get_library_authors_paginated(library_id, limit, 0)
+                                .await?;
+                            if !authors.is_empty() {
+                                out.push(json!({
+                                    "id": "newest-authors",
+                                    "label": "Newest Authors",
+                                    "labelStringKey": "LabelNewestAuthors",
+                                    "type": "authors",
+                                    "entities": authors
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

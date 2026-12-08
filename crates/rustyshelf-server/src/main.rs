@@ -68,6 +68,56 @@ async fn main() -> anyhow::Result<()> {
             let db_path = config.db_path();
             let db = Database::open(&db_path, &config.sqlite).await?;
             let (state, socket_layer) = state::AppState::new(config.clone(), db.clone()).await?;
+
+            // Start debounced background LibraryWatcher across active book library folders
+            let watcher_db = db.clone();
+            let _watcher_handle =
+                rustyshelf_scanner::LibraryWatcher::start(std::time::Duration::from_secs(2))
+                    .ok()
+                    .map(|(mut watcher, mut rx)| {
+                        let libs_db = watcher_db.clone();
+                        tokio::spawn(async move {
+                            if let Ok(libs) = libs_db.list_libraries().await {
+                                for lib in &libs {
+                                    if lib.settings.get("disableWatcher").and_then(|v| v.as_bool())
+                                        == Some(true)
+                                    {
+                                        continue;
+                                    }
+                                    for folder in &lib.folders {
+                                        let p = std::path::Path::new(&folder.full_path);
+                                        if p.exists() {
+                                            let _ = watcher.watch_folder(p);
+                                        }
+                                    }
+                                }
+                            }
+                            while let Some(changed_paths) = rx.recv().await {
+                                info!(
+                                    count = changed_paths.len(),
+                                    "LibraryWatcher detected filesystem changes"
+                                );
+                                if let Ok(libs) = libs_db.list_libraries().await {
+                                    for lib in libs {
+                                        if lib.media_type != "book" {
+                                            continue;
+                                        }
+                                        for folder in &lib.folders {
+                                            let fp = std::path::Path::new(&folder.full_path);
+                                            if changed_paths.iter().any(|p| p.starts_with(fp)) {
+                                                let _ =
+                                                    rustyshelf_scanner::scan_book_library_folder(
+                                                        &libs_db, &lib.id, &folder.id, fp,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    });
+
             let app = routes::build_router(state, socket_layer);
 
             let addr = format!("{}:{}", config.host, config.port);

@@ -15,9 +15,12 @@ use rustyshelf_epub3::{
     create_audio_stripped_epub, extract_audio_track_to_file, parse_epub3_media_overlays,
 };
 use rustyshelf_media::range::mime_from_path;
-use rustyshelf_media::{serve_file_range, ActivePlaybackSession, AudioTrackEntry};
+use rustyshelf_media::{
+    extract_embedded_cover, serve_file_range, ActivePlaybackSession, AudioTrackEntry,
+};
 use rustyshelf_notify::{fetch_audible_ratings_batch, fetch_audible_reviews};
 use rustyshelf_realtime::SocketIoLayer;
+use rustyshelf_scanner::path_safety::{to_posix_string, verify_canonical_containment};
 use rustyshelf_scanner::{
     create_backup, list_backups, scan_book_library_folder, scan_epub3_folders,
 };
@@ -37,15 +40,21 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/me/progress", get(get_my_progress))
         .route("/me/progress/{id}", patch(upsert_my_progress))
         .route("/me/item/{id}/rating", patch(update_my_book_rating))
+        .route(
+            "/me/libraries/{id}/home-shelves",
+            patch(update_my_home_shelves),
+        )
         .route("/users", get(list_users).post(create_user))
         .route("/libraries", get(list_libraries).post(create_library))
-        .route("/libraries/{id}", get(get_library))
+        .route("/libraries/{id}", get(get_library).patch(update_library))
         .route("/libraries/{id}/scan", post(scan_library))
         .route("/libraries/{id}/epub3/scan", post(scan_library_epub3))
+        .route("/libraries/{id}/epub3/files", get(list_library_epub3_files))
         .route(
             "/libraries/{id}/audible-ratings/sync",
             post(sync_library_audible_ratings),
         )
+        .route("/libraries/{id}/download", post(download_multiple_items))
         .route("/libraries/{id}/items", get(get_library_items))
         .route(
             "/libraries/{id}/personalized",
@@ -62,6 +71,8 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/collections", post(create_collection))
         .route("/playlists", post(create_playlist))
         .route("/items/{id}", get(get_item).delete(delete_item))
+        .route("/items/{id}/cover", get(get_item_cover))
+        .route("/items/{id}/download", get(download_item))
         .route("/items/{id}/play", post(play_item))
         .route("/items/{id}/epub3", get(stream_item_epub3))
         .route("/items/{id}/epub3/manifest", get(get_item_epub3_manifest))
@@ -69,9 +80,15 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
             "/items/{id}/epub3/audio/{track_index}",
             get(stream_item_epub3_audio),
         )
+        .route(
+            "/items/{id}/epub3/link",
+            post(link_item_epub3).delete(unlink_item_epub3),
+        )
+        .route("/items/{id}/epub3/sync", patch(update_item_epub3_sync))
         .route("/items/{id}/audible-rating", get(get_item_audible_rating))
         .route("/items/{id}/audible-reviews", get(get_item_audible_reviews))
         .route("/items/batch/get", post(batch_get_items))
+        .route("/authors/{id}/image", get(get_author_image))
         .route(
             "/branding/icon",
             post(upload_branding_icon).delete(delete_branding_icon),
@@ -743,7 +760,7 @@ async fn get_library_personalized(
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
     let shelves = state
         .db
-        .get_library_personalized(&id, &user, include_collections, limit)
+        .get_personalized_shelves_full(&id, &user, include_collections, limit)
         .await?;
     Ok(Json(Value::Array(shelves)))
 }
@@ -1733,4 +1750,508 @@ async fn delete_branding_icon(
         .await?;
     state.socket.emitter("server_settings_updated", &settings);
     Ok(StatusCode::OK)
+}
+
+// ========================
+// Daily-Driver Parity: Covers, Downloads, Home Shelves & EPUB3 Link/Unlink
+// ========================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateHomeShelvesPayload {
+    home_shelves: Option<Value>,
+}
+
+async fn update_my_home_shelves(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(library_id): Path<String>,
+    Json(payload): Json<UpdateHomeShelvesPayload>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&library_id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let updated = state
+        .db
+        .set_user_home_shelves(&user.id, &library_id, payload.home_shelves.clone())
+        .await?;
+    let user_json =
+        serde_json::to_value(updated.to_browser_json(vec![])).unwrap_or_else(|_| json!({}));
+    state
+        .socket
+        .client_emitter(&user.id, "user_updated", &user_json);
+    Ok(Json(json!({
+        "homeShelves": payload.home_shelves,
+        "user": user_json
+    })))
+}
+
+#[derive(Deserialize)]
+struct UpdateLibraryPayload {
+    name: Option<String>,
+    settings: Option<Value>,
+}
+
+async fn update_library(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateLibraryPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let updated = state
+        .db
+        .update_library_settings(&id, payload.name.as_deref(), payload.settings.as_ref())
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+    let val = serde_json::to_value(&updated).unwrap_or_else(|_| json!({}));
+    state.socket.emitter("library_updated", &val);
+    Ok(Json(val))
+}
+
+async fn get_item_cover(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+
+    if let Some(cover_str) = item["media"]["coverPath"].as_str() {
+        let p = PathBuf::from(cover_str);
+        if p.exists() {
+            return serve_file_range(&p, &headers).await.map_err(ApiError);
+        }
+    }
+
+    if let Some(first_audio) = item["media"]["audioFiles"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|af| af["metadata"]["path"].as_str())
+    {
+        let cache_dir = state.config.metadata_path.join("cache").join("covers");
+        if let Some(cached) =
+            extract_embedded_cover(std::path::Path::new(first_audio), &id, &cache_dir)
+        {
+            return serve_file_range(&cached, &headers).await.map_err(ApiError);
+        }
+    }
+
+    Err(ApiError(AppError::NotFound("Cover not found".to_string())))
+}
+
+async fn get_author_image(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let author = state
+        .db
+        .get_author_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Author not found".to_string())))?;
+    let Some(img_str) = author["imagePath"].as_str() else {
+        return Err(ApiError(AppError::NotFound(
+            "Author image not found".to_string(),
+        )));
+    };
+    let p = PathBuf::from(img_str);
+    if !p.exists() {
+        return Err(ApiError(AppError::NotFound(
+            "Author image not found".to_string(),
+        )));
+    }
+    serve_file_range(&p, &headers).await.map_err(ApiError)
+}
+
+async fn download_item(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !user.can_download() {
+        return Err(ApiError(AppError::Forbidden(
+            "Download permission required".to_string(),
+        )));
+    }
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+
+    let target = item["media"]["audioFiles"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|af| af["metadata"]["path"].as_str())
+        .or_else(|| item["media"]["ebookFile"]["metadata"]["path"].as_str())
+        .or_else(|| item["epub3File"]["metadata"]["path"].as_str())
+        .ok_or_else(|| ApiError(AppError::NotFound("No downloadable media file".to_string())))?;
+
+    serve_file_range(std::path::Path::new(target), &headers)
+        .await
+        .map_err(ApiError)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadMultiplePayload {
+    library_item_ids: Vec<String>,
+}
+
+/// Bulk download permission pre-flight: rejects with 403 if ANY requested item is forbidden.
+async fn download_multiple_items(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(library_id): Path<String>,
+    Json(payload): Json<DownloadMultiplePayload>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_download() || !user.can_access_library(&library_id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let mut allowed_ids = Vec::new();
+    for id in &payload.library_item_ids {
+        let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(id).await?
+        else {
+            continue;
+        };
+        if lib_id != library_id
+            || !user.can_access_library_item(&AccessCheckItem {
+                library_id: &lib_id,
+                explicit,
+                tags: &tags,
+            })
+        {
+            return Err(ApiError(AppError::Forbidden(
+                "Forbidden: one or more items cannot be downloaded".to_string(),
+            )));
+        }
+        allowed_ids.push(id.clone());
+    }
+    Ok(Json(json!({ "allowedIds": allowed_ids })))
+}
+
+async fn list_library_epub3_files(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let lib = state
+        .db
+        .find_library_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+    let epub3_folders = lib
+        .settings
+        .get("epub3Folders")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let mut files = Vec::new();
+    if let Some(arr) = epub3_folders.as_array() {
+        for f in arr {
+            let Some(folder_str) = f
+                .get("fullPath")
+                .or_else(|| f.get("path"))
+                .and_then(|s| s.as_str())
+            else {
+                continue;
+            };
+            let root = std::path::Path::new(folder_str);
+            if !root.exists() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("epub"))
+                    != Some(true)
+                {
+                    continue;
+                }
+                let parsed = parse_epub3_media_overlays(entry.path());
+                let (valid, err_msg, title, cues, dur, is_e3, has_mo, has_aud) = match parsed {
+                    Ok(m) => (
+                        m.is_valid_read_along,
+                        m.validation_error,
+                        m.title,
+                        m.cues.len(),
+                        m.total_duration,
+                        m.is_epub3,
+                        m.has_media_overlays,
+                        m.has_embedded_audio,
+                    ),
+                    Err(e) => (
+                        false,
+                        Some(e.to_string()),
+                        None,
+                        0,
+                        0.0,
+                        false,
+                        false,
+                        false,
+                    ),
+                };
+                files.push(json!({
+                    "filename": entry.file_name().to_string_lossy(),
+                    "path": to_posix_string(entry.path()),
+                    "title": title,
+                    "isEpub3": is_e3,
+                    "hasMediaOverlays": has_mo,
+                    "hasEmbeddedAudio": has_aud,
+                    "isValidEpub3": valid,
+                    "validationError": err_msg,
+                    "cueCount": cues,
+                    "duration": dur
+                }));
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "epub3Folders": epub3_folders,
+        "files": files
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkEpub3Payload {
+    file_path: String,
+    sync_mode: Option<String>,
+    audio_offset: Option<f64>,
+}
+
+async fn link_item_epub3(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<String>,
+    Json(payload): Json<LinkEpub3Payload>,
+) -> Result<Json<Value>, ApiError> {
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+    let lib_id = item["libraryId"].as_str().unwrap_or_default();
+    let lib = state
+        .db
+        .find_library_by_id(lib_id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+
+    let target = PathBuf::from(&payload.file_path);
+    let folders = lib
+        .settings
+        .get("epub3Folders")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut contained = false;
+    for f in folders {
+        if let Some(fp) = f
+            .get("fullPath")
+            .or_else(|| f.get("path"))
+            .and_then(|s| s.as_str())
+        {
+            if verify_canonical_containment(std::path::Path::new(fp), &target).is_ok() {
+                contained = true;
+                break;
+            }
+        }
+    }
+    if !contained {
+        return Err(ApiError(AppError::Forbidden(
+            "EPUB3 file path must be inside one of the library configured EPUB3 folders"
+                .to_string(),
+        )));
+    }
+
+    let manifest = parse_epub3_media_overlays(&target)?;
+    if !manifest.is_valid_read_along {
+        return Err(ApiError(AppError::BadRequest(format!(
+            "Cannot link EPUB3: {}",
+            manifest
+                .validation_error
+                .unwrap_or_else(|| "Invalid EPUB3".to_string())
+        ))));
+    }
+
+    let extra_raw: Option<String> =
+        sqlx::query_scalar("SELECT extraData FROM libraryItems WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(state.db.read_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?
+            .flatten();
+    let mut extra: Value = extra_raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    if !extra.is_object() {
+        extra = json!({});
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let epub3_obj = json!({
+        "ebookFormat": "epub",
+        "epubVersion": manifest.epub_version,
+        "isEpub3": true,
+        "hasMediaOverlays": true,
+        "hasEmbeddedAudio": true,
+        "duration": manifest.total_duration,
+        "cueCount": manifest.cues.len(),
+        "syncMode": payload.sync_mode.unwrap_or_else(|| "auto".to_string()),
+        "audioOffset": payload.audio_offset.unwrap_or(0.0),
+        "autoMatched": false,
+        "linkedAt": now_ms,
+        "updatedAt": now_ms,
+        "metadata": {
+            "filename": target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            "ext": ".epub",
+            "path": to_posix_string(&target),
+            "size": std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0)
+        }
+    });
+    extra
+        .as_object_mut()
+        .unwrap()
+        .insert("epub3File".to_string(), epub3_obj.clone());
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE libraryItems SET extraData = ?, updatedAt = ? WHERE id = ?")
+        .bind(serde_json::to_string(&extra).unwrap())
+        .bind(&now)
+        .bind(&id)
+        .execute(state.db.write_pool())
+        .await
+        .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+
+    let _ = state.db.auto_enable_read_along_shelf(lib_id).await;
+    let updated_item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .unwrap_or_else(|| json!({}));
+    state.socket.emitter("item_updated", &updated_item);
+
+    Ok(Json(json!({
+        "libraryItem": updated_item,
+        "epub3File": epub3_obj
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncEpub3Payload {
+    sync_mode: Option<String>,
+    audio_offset: Option<f64>,
+    chapter_map: Option<Value>,
+}
+
+async fn update_item_epub3_sync(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<String>,
+    Json(payload): Json<SyncEpub3Payload>,
+) -> Result<Json<Value>, ApiError> {
+    let extra_raw: Option<String> =
+        sqlx::query_scalar("SELECT extraData FROM libraryItems WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(state.db.read_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?
+            .flatten();
+    let mut extra: Value = extra_raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let Some(ef) = extra.get_mut("epub3File").and_then(|v| v.as_object_mut()) else {
+        return Err(ApiError(AppError::BadRequest(
+            "Item has no linked EPUB3 file".to_string(),
+        )));
+    };
+    if let Some(m) = payload.sync_mode {
+        ef.insert("syncMode".to_string(), json!(m));
+    }
+    if let Some(o) = payload.audio_offset {
+        ef.insert("audioOffset".to_string(), json!(o));
+    }
+    if let Some(cm) = payload.chapter_map {
+        ef.insert("chapterMap".to_string(), cm);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE libraryItems SET extraData = ?, updatedAt = ? WHERE id = ?")
+        .bind(serde_json::to_string(&extra).unwrap())
+        .bind(&now)
+        .bind(&id)
+        .execute(state.db.write_pool())
+        .await
+        .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+
+    let updated_item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .unwrap_or_else(|| json!({}));
+    state.socket.emitter("item_updated", &updated_item);
+    Ok(Json(json!({ "libraryItem": updated_item })))
+}
+
+async fn unlink_item_epub3(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let extra_raw: Option<String> =
+        sqlx::query_scalar("SELECT extraData FROM libraryItems WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(state.db.read_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?
+            .flatten();
+    let mut extra: Value = extra_raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = extra.as_object_mut() {
+        obj.remove("epub3File");
+    }
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE libraryItems SET extraData = ?, updatedAt = ? WHERE id = ?")
+        .bind(serde_json::to_string(&extra).unwrap())
+        .bind(&now)
+        .bind(&id)
+        .execute(state.db.write_pool())
+        .await
+        .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+
+    let updated_item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .unwrap_or_else(|| json!({}));
+    state.socket.emitter("item_updated", &updated_item);
+    Ok(Json(json!({ "libraryItem": updated_item })))
 }
