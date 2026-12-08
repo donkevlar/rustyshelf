@@ -1,11 +1,11 @@
-<svg version="1.1" id="RustyShelfBanner" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6800 1237.2" xml:space="preserve">
+<svg version="1.1" id="RustyShelfBanner" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8400 1237.2" xml:space="preserve">
 <style type="text/css">
 	.st0{fill:#FFFFFF;}
 	.st1{fill:url(#ABS_GOLD_GRAD);}
 	.rust-badge{fill:url(#RUST_BADGE_GRAD);}
 	.rust-rivet{fill:#C93A12;}
 	.wordmark{font-family:'GentiumBookBasic','Georgia',serif;font-size:800px;fill:#C9C9C9;}
-	.tagline{font-family:'GentiumBasic','Georgia',serif;font-size:295px;fill:#7A7A7A;}
+	.tagline{font-family:'GentiumBasic','Georgia',serif;font-size:260px;fill:#7A7A7A;}
 </style>
 <title>RustyShelf</title>
 <defs>
