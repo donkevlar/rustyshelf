@@ -33,6 +33,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
     let api_router = Router::new()
+        .route("/authorize", post(authorize_user))
         .route("/me", get(get_me))
         .route("/me/password", patch(change_my_password))
         .route("/me/sessions", get(list_my_sessions))
@@ -206,9 +207,9 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/ping", get(ping))
         .route("/healthcheck", get(healthcheck))
         .route("/status", get(server_status))
-        .route("/init", post(init_server))
-        .route("/login", post(login))
-        .route("/logout", post(logout))
+        .route("/init", get(serve_spa_index).post(init_server))
+        .route("/login", get(serve_spa_index).post(login))
+        .route("/logout", get(serve_spa_index).post(logout))
         .route("/auth/refresh", post(refresh_token))
         .route("/auth/openid", get(crate::oidc::oidc_authorize))
         .route("/auth/openid/callback", get(crate::oidc::oidc_callback))
@@ -263,6 +264,73 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
 
 async fn ping() -> Json<Value> {
     Json(json!({ "success": true }))
+}
+
+async fn serve_spa_index(State(state): State<AppState>) -> Result<Response, ApiError> {
+    if let Some(web_dir) = &state.config.web_dist_path {
+        let candidate = {
+            let p200 = web_dir.join("200.html");
+            if p200.exists() {
+                p200
+            } else {
+                web_dir.join("index.html")
+            }
+        };
+        if let Ok(html) = tokio::fs::read(&candidate).await {
+            let mut resp = Response::new(axum::body::Body::from(html));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            return Ok(resp);
+        }
+    }
+    Err(ApiError(AppError::NotFound(
+        "Web UI not bundled".to_string(),
+    )))
+}
+
+async fn default_server_settings_json(state: &AppState) -> Result<Value, AppError> {
+    let mut ss = state
+        .db
+        .get_setting_json("server-settings")
+        .await?
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = ss.as_object_mut() {
+        obj.entry("id").or_insert_with(|| json!("server-settings"));
+        obj.entry("language").or_insert_with(|| json!("en-us"));
+        obj.entry("dateFormat")
+            .or_insert_with(|| json!("MM/dd/yyyy"));
+        obj.entry("timeFormat").or_insert_with(|| json!("HH:mm"));
+        obj.entry("chromecastEnabled")
+            .or_insert_with(|| json!(false));
+        obj.entry("sortingIgnorePrefix")
+            .or_insert_with(|| json!(false));
+        obj.entry("bookshelfView").or_insert_with(|| json!(1));
+        obj.entry("showAudibleRatings")
+            .or_insert_with(|| json!(true));
+    }
+    Ok(ss)
+}
+
+async fn authorize_user(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    let libs = state.db.list_libraries().await?;
+    let default_lib_id = libs
+        .into_iter()
+        .find(|l| user.can_access_library(&l.id))
+        .map(|l| l.id);
+    let email_cfg = crate::notifications::load_email_settings(&state).await;
+    let browser_user = user.to_browser_json(vec![]);
+    Ok(Json(json!({
+        "user": browser_user,
+        "userDefaultLibraryId": default_lib_id,
+        "serverSettings": default_server_settings_json(&state).await?,
+        "ereaderDevices": email_cfg.ereader_devices,
+        "Source": "rustyshelf",
+    })))
 }
 
 async fn healthcheck() -> StatusCode {
@@ -403,13 +471,20 @@ async fn login(
         .find(|l| user.can_access_library(&l.id))
         .map(|l| l.id);
 
-    let mut browser_user = user.to_browser_json(vec![]);
-    browser_user.token = access_token.clone();
+    let mut browser_user_val =
+        serde_json::to_value(user.to_browser_json(vec![])).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = browser_user_val.as_object_mut() {
+        obj.insert("token".to_string(), json!(access_token));
+        obj.insert("accessToken".to_string(), json!(access_token));
+        obj.insert("refreshToken".to_string(), json!(refresh_token));
+    }
+    let email_cfg = crate::notifications::load_email_settings(&state).await;
 
     Ok(Json(json!({
-        "user": browser_user,
+        "user": browser_user_val,
         "userDefaultLibraryId": default_lib_id,
-        "serverSettings": state.db.get_setting_json("server-settings").await?.unwrap_or_else(|| json!({})),
+        "serverSettings": default_server_settings_json(&state).await?,
+        "ereaderDevices": email_cfg.ereader_devices,
         "Source": "rustyshelf",
         "accessToken": access_token,
         "refreshToken": refresh_token,
