@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local runtime config / metadata / SQLite state
+/config/
+/metadata/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Frontend / Node (web client)
+/web/node_modules/
+/web/dist/
+/web/.nuxt/
+/web/.output/
+
+# Environment & IDE
+.env
+.env.local
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
