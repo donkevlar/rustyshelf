@@ -8,21 +8,27 @@ RUN apk add --no-cache git
 WORKDIR /web
 RUN git clone --depth 1 --branch "${WEB_UI_REF}" "${WEB_UI_REPO}" /web/repo
 WORKDIR /web/repo/client
-RUN npm ci && npm cache clean --force && npm run generate
+RUN --mount=type=cache,id=npm-cache,target=/root/.npm \
+    npm ci && npm run generate
 
-### STAGE 1: Compile RustyShelf server binary ###
+### STAGE 1: Compile RustyShelf server binary with persistent BuildKit Cargo caches ###
 FROM rust:alpine AS builder
+ARG TARGETARCH
 RUN apk add --no-cache musl-dev gcc pkgconfig
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --bin rustyshelf
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
+    cargo build --release --bin rustyshelf && \
+    cp /src/target/release/rustyshelf /usr/local/bin/rustyshelf
 
 ### STAGE 2: Minimal runtime image ###
 FROM alpine:3.21
 RUN apk add --no-cache tzdata ffmpeg tini ca-certificates
 WORKDIR /app
-COPY --from=builder /src/target/release/rustyshelf /usr/local/bin/rustyshelf
+COPY --from=builder /usr/local/bin/rustyshelf /usr/local/bin/rustyshelf
 COPY --from=web-builder /web/repo/client/dist /app/web/dist
 
 ENV HOST=0.0.0.0 \
