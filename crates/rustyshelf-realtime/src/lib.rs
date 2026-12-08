@@ -38,10 +38,12 @@ impl SocketAuthority {
 
                         let Some(user) = user_opt else {
                             warn!(sid = %s.id, "Socket.IO auth rejected: invalid token");
+                            let _ = s.emit("auth_failed", &json!({}));
                             let _ = s.emit("invalid_token", &json!({}));
                             return;
                         };
                         if !user.is_active || user.is_locked {
+                            let _ = s.emit("auth_failed", &json!({}));
                             let _ = s.emit("invalid_token", &json!({}));
                             return;
                         }

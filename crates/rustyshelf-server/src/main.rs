@@ -1,3 +1,4 @@
+mod admin_api;
 mod audio_tools;
 mod feeds;
 mod metadata_search;

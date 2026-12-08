@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 /// Default 10-minute TTL matching upstream `OidcAuthStrategy.openIdAuthSession`.
 pub const OIDC_SESSION_TTL: Duration = Duration::from_secs(600);
+/// Hard cap on pending OIDC sessions to prevent memory exhaustion under abuse.
+pub const MAX_OIDC_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct OidcPendingSession {
@@ -38,6 +40,16 @@ impl OidcSessionStore {
 
     pub fn insert(&self, state: String, session: OidcPendingSession) {
         self.purge_expired();
+        if self.entries.len() >= MAX_OIDC_SESSIONS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|e| e.value().created_at)
+                .map(|e| e.key().clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
         self.entries.insert(state, session);
     }
 

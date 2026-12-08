@@ -72,6 +72,8 @@ fn row_to_minified_book(r: &sqlx::sqlite::SqliteRow) -> Value {
         "isMissing": r.try_get::<i64, _>("isMissing").unwrap_or(0) != 0,
         "isInvalid": r.try_get::<i64, _>("isInvalid").unwrap_or(0) != 0,
         "mediaType": "book",
+        "addedAt": r.try_get::<Option<String>, _>("createdAt").ok().flatten(),
+        "updatedAt": r.try_get::<Option<String>, _>("updatedAt").ok().flatten(),
         "numFiles": r.try_get::<i64, _>("numFiles").unwrap_or(0),
         "size": r.try_get::<i64, _>("size").unwrap_or(0),
         "hasEpub3": has_epub3,

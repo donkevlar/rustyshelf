@@ -181,6 +181,7 @@ pub struct UserForBrowser {
     pub permissions: UserPermissions,
     pub libraries_accessible: Vec<String>,
     pub item_tags_selected: Vec<String>,
+    #[serde(rename = "hasOpenIDLink")]
     pub has_open_id_link: bool,
     pub book_ratings: HashMap<String, u8>,
     pub home_shelves_by_library: Value,

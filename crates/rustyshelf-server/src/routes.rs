@@ -1,7 +1,7 @@
 use crate::state::{AdminUser, ApiError, AppState, AuthUser};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
@@ -45,9 +45,54 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
             "/me/libraries/{id}/home-shelves",
             patch(update_my_home_shelves),
         )
+        .route("/me/branding", patch(crate::admin_api::update_my_branding))
+        .route(
+            "/me/listening-stats",
+            get(crate::admin_api::get_my_listening_stats),
+        )
+        .route(
+            "/stats/year/{year}",
+            get(crate::admin_api::get_my_year_stats),
+        )
+        .route("/filesystem", get(crate::admin_api::browse_filesystem))
+        .route("/tags", get(crate::admin_api::list_all_tags))
+        .route("/settings", patch(crate::admin_api::update_server_settings))
+        .route(
+            "/settings/branding/icon",
+            post(upload_branding_icon).delete(delete_branding_icon),
+        )
+        .route(
+            "/auth-settings",
+            get(crate::admin_api::get_auth_settings).patch(crate::admin_api::update_auth_settings),
+        )
         .route("/users", get(list_users).post(create_user))
+        .route(
+            "/users/{id}",
+            get(crate::admin_api::get_user_by_id)
+                .patch(crate::admin_api::update_user_by_id)
+                .delete(crate::admin_api::delete_user_by_id),
+        )
+        .route(
+            "/users/{id}/openid-unlink",
+            patch(crate::admin_api::unlink_user_openid),
+        )
+        .route(
+            "/users/{id}/listening-sessions",
+            get(crate::admin_api::get_user_listening_sessions),
+        )
+        .route("/sessions", get(crate::admin_api::list_all_sessions))
+        .route("/sessions/open", get(crate::admin_api::list_open_sessions))
         .route("/libraries", get(list_libraries).post(create_library))
-        .route("/libraries/{id}", get(get_library).patch(update_library))
+        .route(
+            "/libraries/order",
+            post(crate::admin_api::reorder_libraries),
+        )
+        .route(
+            "/libraries/{id}",
+            get(get_library)
+                .patch(update_library)
+                .delete(crate::admin_api::delete_library),
+        )
         .route("/libraries/{id}/scan", post(scan_library))
         .route("/libraries/{id}/epub3/scan", post(scan_library_epub3))
         .route("/libraries/{id}/epub3/files", get(list_library_epub3_files))
@@ -72,7 +117,22 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/collections", post(create_collection))
         .route("/playlists", post(create_playlist))
         .route("/items/{id}", get(get_item).delete(delete_item))
-        .route("/items/{id}/cover", get(get_item_cover))
+        .route(
+            "/items/{id}/media",
+            patch(crate::admin_api::update_item_media),
+        )
+        .route(
+            "/items/{id}/cover",
+            get(get_item_cover).post(crate::admin_api::upload_item_cover),
+        )
+        .route(
+            "/items/{id}/ebook",
+            get(crate::admin_api::stream_item_ebook),
+        )
+        .route(
+            "/items/{id}/ebook/{file_id}",
+            get(crate::admin_api::stream_item_ebook_by_file_id),
+        )
         .route("/items/{id}/download", get(download_item))
         .route("/items/{id}/play", post(play_item))
         .route("/items/{id}/epub3", get(stream_item_epub3))
@@ -109,6 +169,10 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route(
             "/search/books",
             get(crate::metadata_search::search_books_endpoint),
+        )
+        .route(
+            "/search/providers",
+            get(crate::admin_api::list_search_providers),
         )
         .route(
             "/search/covers",
@@ -212,6 +276,10 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/logout", get(serve_spa_index).post(logout))
         .route("/auth/refresh", post(refresh_token))
         .route("/auth/openid", get(crate::oidc::oidc_authorize))
+        .route(
+            "/auth/openid/config",
+            get(crate::admin_api::fetch_oidc_discovery_config),
+        )
         .route("/auth/openid/callback", get(crate::oidc::oidc_callback))
         .route(
             "/auth/openid/mobile-redirect",
@@ -413,7 +481,7 @@ async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let bucket_key = rate_limit_key(&headers);
     if state.auth_limiter.is_limited(&bucket_key) {
         return Err(ApiError(AppError::TooManyRequests(
@@ -480,7 +548,7 @@ async fn login(
     }
     let email_cfg = crate::notifications::load_email_settings(&state).await;
 
-    Ok(Json(json!({
+    let mut resp = Json(json!({
         "user": browser_user_val,
         "userDefaultLibraryId": default_lib_id,
         "serverSettings": default_server_settings_json(&state).await?,
@@ -489,7 +557,15 @@ async fn login(
         "accessToken": access_token,
         "refreshToken": refresh_token,
         "sessionId": session_id
-    })))
+    }))
+    .into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format!(
+        "refresh_token={refresh_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        REFRESH_TOKEN_TTL_DAYS * 86400
+    )) {
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -498,15 +574,42 @@ struct RefreshPayload {
     refresh_token: String,
 }
 
+fn extract_refresh_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("refresh_token=") {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn refresh_token(
     State(state): State<AppState>,
-    Json(payload): Json<RefreshPayload>,
-) -> Result<Json<Value>, ApiError> {
+    headers: HeaderMap,
+    body: Option<Json<RefreshPayload>>,
+) -> Result<Response, ApiError> {
+    let bucket_key = rate_limit_key(&headers);
+    if state.auth_limiter.is_limited(&bucket_key) {
+        return Err(ApiError(AppError::TooManyRequests(
+            "Too many authentication attempts. Please try again later.".to_string(),
+        )));
+    }
+    let supplied_token = body
+        .map(|Json(p)| p.refresh_token)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| extract_refresh_cookie(&headers))
+        .ok_or_else(|| ApiError(AppError::Unauthorized("Missing refresh token".to_string())))?;
+
     let Some((session_id, user_id, expires_str)) = state
         .db
-        .find_session_by_refresh_token(&payload.refresh_token)
+        .find_session_by_refresh_token(&supplied_token)
         .await?
     else {
+        state.auth_limiter.record_failure(&bucket_key);
         return Err(ApiError(AppError::Unauthorized(
             "Invalid refresh token".to_string(),
         )));
@@ -543,14 +646,30 @@ async fn refresh_token(
 
     state
         .db
-        .rotate_session_refresh_token(&session_id, &payload.refresh_token, &new_refresh, new_exp)
+        .rotate_session_refresh_token(&session_id, &supplied_token, &new_refresh, new_exp)
         .await?;
 
-    Ok(Json(json!({
-        "user": user.to_browser_json(vec![]),
+    let mut browser_user_val =
+        serde_json::to_value(user.to_browser_json(vec![])).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = browser_user_val.as_object_mut() {
+        obj.insert("token".to_string(), json!(new_access));
+        obj.insert("accessToken".to_string(), json!(new_access));
+        obj.insert("refreshToken".to_string(), json!(new_refresh));
+    }
+
+    let mut resp = Json(json!({
+        "user": browser_user_val,
         "accessToken": new_access,
         "refreshToken": new_refresh
-    })))
+    }))
+    .into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format!(
+        "refresh_token={new_refresh}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        REFRESH_TOKEN_TTL_DAYS * 86400
+    )) {
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(resp)
 }
 
 async fn logout(
@@ -709,12 +828,18 @@ async fn list_users(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CreateUserPayload {
     username: String,
     password: String,
     #[serde(rename = "type")]
     user_type: Option<String>,
     email: Option<String>,
+    is_active: Option<bool>,
+    is_locked: Option<bool>,
+    permissions: Option<Value>,
+    libraries_accessible: Option<Value>,
+    item_tags_selected: Option<Value>,
 }
 
 async fn create_user(
@@ -730,13 +855,58 @@ async fn create_user(
     }
     let role = payload.user_type.as_deref().unwrap_or("user");
     let pash = hash_password(&payload.password)?;
-    let user = state
+    let created = state
         .db
         .create_user(username, payload.email.as_deref(), &pash, role)
         .await?;
-    Ok(Json(json!({
-        "user": user.to_browser_json(vec![])
-    })))
+
+    if payload.permissions.is_some()
+        || payload.libraries_accessible.is_some()
+        || payload.item_tags_selected.is_some()
+        || payload.is_active.is_some()
+        || payload.is_locked.is_some()
+    {
+        let mut perms_val =
+            serde_json::to_value(&created.permissions).unwrap_or_else(|_| json!({}));
+        if let (Some(p_obj), Some(in_p)) = (
+            perms_val.as_object_mut(),
+            payload.permissions.as_ref().and_then(|v| v.as_object()),
+        ) {
+            for (k, v) in in_p {
+                p_obj.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(libs) = &payload.libraries_accessible {
+            if let Some(p_obj) = perms_val.as_object_mut() {
+                p_obj.insert("librariesAccessible".to_string(), libs.clone());
+            }
+        }
+        if let Some(tags) = &payload.item_tags_selected {
+            if let Some(p_obj) = perms_val.as_object_mut() {
+                p_obj.insert("itemTagsSelected".to_string(), tags.clone());
+            }
+        }
+        let is_active = payload.is_active.unwrap_or(true);
+        let is_locked = payload.is_locked.unwrap_or(false);
+        sqlx::query("UPDATE users SET permissions = ?, isActive = ?, isLocked = ? WHERE id = ?")
+            .bind(serde_json::to_string(&perms_val).unwrap_or_else(|_| "{}".into()))
+            .bind(if is_active { 1i64 } else { 0i64 })
+            .bind(if is_locked { 1i64 } else { 0i64 })
+            .bind(&created.id)
+            .execute(state.db.write_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+    }
+
+    let final_user = state
+        .db
+        .find_user_by_id(&created.id)
+        .await?
+        .unwrap_or(created);
+    let browser_val =
+        serde_json::to_value(final_user.to_browser_json(vec![])).unwrap_or_else(|_| json!({}));
+    state.socket.admin_emitter("user_added", &browser_val);
+    Ok(Json(json!({ "user": browser_val })))
 }
 
 async fn list_libraries(
@@ -755,10 +925,20 @@ async fn list_libraries(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct LibraryFolderInput {
+    id: Option<String>,
+    full_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CreateLibraryPayload {
     name: String,
     media_type: Option<String>,
     provider: Option<String>,
+    icon: Option<String>,
+    folders: Option<Vec<LibraryFolderInput>>,
+    settings: Option<Value>,
 }
 
 async fn create_library(
@@ -774,15 +954,63 @@ async fn create_library(
             payload.provider.as_deref().unwrap_or("audible"),
         )
         .await?;
-    Ok(Json(
-        serde_json::to_value(lib).unwrap_or_else(|_| json!({})),
-    ))
+
+    let now = Utc::now().to_rfc3339();
+    if let Some(icon) = payload.icon.as_deref().filter(|s| !s.trim().is_empty()) {
+        sqlx::query("UPDATE libraries SET icon = ?, updatedAt = ? WHERE id = ?")
+            .bind(icon)
+            .bind(&now)
+            .bind(&lib.id)
+            .execute(state.db.write_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+    }
+    if let Some(settings) = &payload.settings {
+        let _ = state
+            .db
+            .update_library_settings(&lib.id, None, Some(settings))
+            .await?;
+    }
+    if let Some(folders) = &payload.folders {
+        for f in folders {
+            let fp = f.full_path.trim();
+            if fp.is_empty() {
+                continue;
+            }
+            let fid =
+                f.id.clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            sqlx::query(
+                "INSERT INTO libraryFolders (id, path, libraryId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&fid)
+            .bind(fp)
+            .bind(&lib.id)
+            .bind(&now)
+            .bind(&now)
+            .execute(state.db.write_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+        }
+    }
+
+    let full_lib = state.db.find_library_by_id(&lib.id).await?.unwrap_or(lib);
+    let val = serde_json::to_value(&full_lib).unwrap_or_else(|_| json!({}));
+    state.socket.emitter("library_added", &val);
+    Ok(Json(val))
+}
+
+#[derive(Deserialize, Default)]
+struct GetLibraryQuery {
+    include: Option<String>,
 }
 
 async fn get_library(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
+    Query(query): Query<GetLibraryQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if !user.can_access_library(&id) {
         return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
@@ -792,6 +1020,38 @@ async fn get_library(
         .find_library_by_id(&id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+
+    let wants_filterdata = query
+        .include
+        .as_deref()
+        .map(|s| s.split(',').any(|p| p.trim() == "filterdata"))
+        .unwrap_or(false);
+
+    if wants_filterdata {
+        let filterdata = state.db.get_library_filter_data(&id).await?;
+        let issues: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM libraryItems WHERE libraryId = ? AND (isMissing = 1 OR isInvalid = 1)",
+        )
+        .bind(&id)
+        .fetch_one(state.db.read_pool())
+        .await
+        .unwrap_or(0);
+        let num_user_playlists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM playlists WHERE libraryId = ? AND userId = ?")
+                .bind(&id)
+                .bind(&user.id)
+                .fetch_one(state.db.read_pool())
+                .await
+                .unwrap_or(0);
+
+        return Ok(Json(json!({
+            "library": lib,
+            "filterdata": filterdata,
+            "issues": issues,
+            "numUserPlaylists": num_user_playlists,
+        })));
+    }
+
     Ok(Json(
         serde_json::to_value(lib).unwrap_or_else(|_| json!({})),
     ))
@@ -1324,11 +1584,16 @@ async fn sync_playback_session(
     };
     let dur = payload.duration.unwrap_or(sess.duration);
     let is_finished = dur > 0.0 && (dur - sess.current_time) <= 10.0;
+    let progress_ratio = if dur > 0.0 {
+        (sess.current_time / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     state
         .db
         .upsert_media_progress(
             &user.id,
-            &sess.media_item_id,
+            &sess.library_item_id,
             dur,
             sess.current_time,
             is_finished,
@@ -1338,10 +1603,13 @@ async fn sync_playback_session(
         &user.id,
         "user_item_progress_updated",
         &json!({
-            "id": sess.media_item_id,
+            "id": sess.library_item_id,
             "data": {
+                "id": sess.library_item_id,
+                "libraryItemId": sess.library_item_id,
                 "currentTime": sess.current_time,
                 "duration": dur,
+                "progress": progress_ratio,
                 "isFinished": is_finished
             }
         }),
@@ -1627,6 +1895,27 @@ async fn stream_item_epub3(
         .get_item_expanded_by_id(&id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+    let lib_id = item.get("libraryId").and_then(|v| v.as_str()).unwrap_or("");
+    let explicit = item
+        .pointer("/media/metadata/explicit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let tags: Vec<String> = item
+        .pointer("/media/tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
     let epub_path_str = item["epub3File"]["metadata"]["path"]
         .as_str()
         .or_else(|| item["media"]["ebookFile"]["metadata"]["path"].as_str())
@@ -1675,6 +1964,27 @@ async fn stream_item_epub3_audio(
         .get_item_expanded_by_id(&id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+    let lib_id = item.get("libraryId").and_then(|v| v.as_str()).unwrap_or("");
+    let explicit = item
+        .pointer("/media/metadata/explicit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let tags: Vec<String> = item
+        .pointer("/media/tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
     let epub_path_str = item["epub3File"]["metadata"]["path"]
         .as_str()
         .or_else(|| item["media"]["ebookFile"]["metadata"]["path"].as_str())
@@ -1999,8 +2309,12 @@ async fn update_my_home_shelves(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateLibraryPayload {
     name: Option<String>,
+    icon: Option<String>,
+    provider: Option<String>,
+    folders: Option<Vec<LibraryFolderInput>>,
     settings: Option<Value>,
 }
 
@@ -2010,9 +2324,86 @@ async fn update_library(
     Path(id): Path<String>,
     Json(payload): Json<UpdateLibraryPayload>,
 ) -> Result<Json<Value>, ApiError> {
-    let updated = state
+    let _ = state
         .db
         .update_library_settings(&id, payload.name.as_deref(), payload.settings.as_ref())
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+
+    let now = Utc::now().to_rfc3339();
+    if let Some(icon) = payload.icon.as_deref() {
+        sqlx::query("UPDATE libraries SET icon = ?, updatedAt = ? WHERE id = ?")
+            .bind(icon)
+            .bind(&now)
+            .bind(&id)
+            .execute(state.db.write_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+    }
+    if let Some(provider) = payload.provider.as_deref() {
+        sqlx::query("UPDATE libraries SET provider = ?, updatedAt = ? WHERE id = ?")
+            .bind(provider)
+            .bind(&now)
+            .bind(&id)
+            .execute(state.db.write_pool())
+            .await
+            .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+    }
+    if let Some(folders) = &payload.folders {
+        let mut keep_ids = Vec::new();
+        for f in folders {
+            let fp = f.full_path.trim();
+            if fp.is_empty() {
+                continue;
+            }
+            if let Some(existing_id) = f.id.as_deref().filter(|s| !s.trim().is_empty()) {
+                keep_ids.push(existing_id.to_string());
+                sqlx::query(
+                    "INSERT INTO libraryFolders (id, path, libraryId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET path = excluded.path, updatedAt = excluded.updatedAt",
+                )
+                .bind(existing_id)
+                .bind(fp)
+                .bind(&id)
+                .bind(&now)
+                .bind(&now)
+                .execute(state.db.write_pool())
+                .await
+                .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+            } else {
+                let fid = uuid::Uuid::new_v4().to_string();
+                keep_ids.push(fid.clone());
+                sqlx::query(
+                    "INSERT INTO libraryFolders (id, path, libraryId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(&fid)
+                .bind(fp)
+                .bind(&id)
+                .bind(&now)
+                .bind(&now)
+                .execute(state.db.write_pool())
+                .await
+                .map_err(|e| ApiError(AppError::Database(e.to_string())))?;
+            }
+        }
+        let existing_rows: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM libraryFolders WHERE libraryId = ?")
+                .bind(&id)
+                .fetch_all(state.db.read_pool())
+                .await
+                .unwrap_or_default();
+        for old_id in existing_rows {
+            if !keep_ids.contains(&old_id) {
+                let _ = sqlx::query("DELETE FROM libraryFolders WHERE id = ?")
+                    .bind(&old_id)
+                    .execute(state.db.write_pool())
+                    .await;
+            }
+        }
+    }
+
+    let updated = state
+        .db
+        .find_library_by_id(&id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
     let val = serde_json::to_value(&updated).unwrap_or_else(|_| json!({}));

@@ -148,6 +148,18 @@ pub async fn oidc_authorize(
     headers: HeaderMap,
     Query(query): Query<OidcStartQuery>,
 ) -> Result<Response, ApiError> {
+    let rate_key = format!(
+        "oidc:{}",
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("default")
+    );
+    if state.auth_limiter.is_limited(&rate_key) {
+        return Err(ApiError(AppError::TooManyRequests(
+            "Too many authentication attempts. Please try again later.".to_string(),
+        )));
+    }
     let cfg = load_oidc_settings(&state).await;
     if !cfg.enabled || cfg.authorization_url.is_empty() || cfg.client_id.is_empty() {
         return Err(ApiError(AppError::BadRequest(
@@ -224,7 +236,20 @@ pub async fn oidc_callback(
     headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, ApiError> {
+    let rate_key = format!(
+        "oidc:{}",
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("default")
+    );
+    if state.auth_limiter.is_limited(&rate_key) {
+        return Err(ApiError(AppError::TooManyRequests(
+            "Too many authentication attempts. Please try again later.".to_string(),
+        )));
+    }
     if let Some(err) = query.error {
+        state.auth_limiter.record_failure(&rate_key);
         return Err(ApiError(AppError::Unauthorized(format!(
             "OIDC provider returned error: {err}"
         ))));
@@ -238,11 +263,12 @@ pub async fn oidc_callback(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError(AppError::BadRequest("Missing OIDC state".to_string())))?;
 
-    let pending = state.oidc_sessions.take(&state_param).ok_or_else(|| {
-        ApiError(AppError::BadRequest(
+    let Some(pending) = state.oidc_sessions.take(&state_param) else {
+        state.auth_limiter.record_failure(&rate_key);
+        return Err(ApiError(AppError::BadRequest(
             "Invalid or expired OIDC state".to_string(),
-        ))
-    })?;
+        )));
+    };
 
     let cfg = load_oidc_settings(&state).await;
     if !cfg.enabled || cfg.token_url.is_empty() {
