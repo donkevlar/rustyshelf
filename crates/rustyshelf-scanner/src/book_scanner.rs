@@ -9,9 +9,148 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+static LIBRARY_SCAN_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+fn library_scan_lock(library_id: &str) -> Arc<AsyncMutex<()>> {
+    let map = LIBRARY_SCAN_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(library_id.to_string())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
+}
+
+/// Detect multi-disc / multi-part subfolders (`CD1`, `CD 02`, `Disc 1`, `Disk 2`, `Part 1`)
+/// so their tracks merge into the parent book folder instead of creating duplicate books.
+fn is_disc_subfolder(dir_name: &str) -> bool {
+    let lower = dir_name.trim().to_ascii_lowercase();
+    for prefix in ["cd", "disc", "disk", "part", "pt"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let trimmed = rest.trim_start_matches([' ', '_', '-', '.']);
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remove duplicate `libraryItems` rows sharing the same `(libraryId, path)` (keeping the best
+/// row with a cover / most recent update) plus orphaned `books`, `bookAuthors`, `bookSeries`,
+/// `authors`, and `series`.
+async fn deduplicate_library_items(db: &Database, library_id: &str) -> AppResult<usize> {
+    let dup_paths: Vec<String> = sqlx::query_scalar(
+        r#"SELECT path FROM libraryItems
+           WHERE libraryId = ? AND path IS NOT NULL AND path != ''
+           GROUP BY path
+           HAVING COUNT(*) > 1"#,
+    )
+    .bind(library_id)
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if dup_paths.is_empty() {
+        return Ok(0);
+    }
+
+    let mut removed = 0usize;
+    let mut tx = db
+        .write_pool()
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    for path in &dup_paths {
+        let rows = sqlx::query(
+            r#"SELECT li.id AS itemId, li.mediaId AS bookId
+               FROM libraryItems li
+               LEFT JOIN books b ON b.id = li.mediaId
+               WHERE li.libraryId = ? AND li.path = ?
+               ORDER BY
+                 CASE WHEN b.coverPath IS NOT NULL AND b.coverPath != '' THEN 0 ELSE 1 END ASC,
+                 li.updatedAt DESC,
+                 li.createdAt ASC"#,
+        )
+        .bind(library_id)
+        .bind(path)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // Keep row 0 (best candidate); remove all remaining duplicate rows
+        for dup in rows.into_iter().skip(1) {
+            let item_id: String = dup.try_get("itemId").unwrap_or_default();
+            let book_id: String = dup.try_get("bookId").unwrap_or_default();
+            sqlx::query("DELETE FROM libraryItems WHERE id = ?")
+                .bind(&item_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            if !book_id.is_empty() {
+                sqlx::query("DELETE FROM bookAuthors WHERE bookId = ?")
+                    .bind(&book_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                sqlx::query("DELETE FROM bookSeries WHERE bookId = ?")
+                    .bind(&book_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                sqlx::query("DELETE FROM books WHERE id = ?")
+                    .bind(&book_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+            }
+            removed += 1;
+        }
+    }
+
+    // Prune orphaned authors & series in this library that no longer reference any book
+    sqlx::query(
+        r#"DELETE FROM authors
+           WHERE libraryId = ?
+             AND id NOT IN (SELECT DISTINCT authorId FROM bookAuthors)"#,
+    )
+    .bind(library_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query(
+        r#"DELETE FROM series
+           WHERE libraryId = ?
+             AND id NOT IN (SELECT DISTINCT seriesId FROM bookSeries)"#,
+    )
+    .bind(library_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if removed > 0 {
+        info!(
+            library_id = %library_id,
+            duplicate_paths = dup_paths.len(),
+            removed_items = removed,
+            "Cleaned up duplicate library items"
+        );
+    }
+
+    Ok(removed)
+}
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "m4b", "m4a", "flac", "ogg", "opus", "wav", "aac", "wma",
@@ -25,6 +164,7 @@ pub struct FolderScanStats {
     pub added: usize,
     pub updated: usize,
     pub skipped: usize,
+    pub removed: usize,
     pub total_found: usize,
 }
 
@@ -232,6 +372,10 @@ where
         )));
     }
 
+    // Serialize scans per library so concurrent watcher/manual/cron triggers never race & duplicate rows
+    let lock = library_scan_lock(library_id);
+    let _scan_guard = lock.lock().await;
+
     info!(
         library_id = %library_id,
         folder = %folder_path.display(),
@@ -239,8 +383,11 @@ where
         "Starting book folder scan"
     );
 
+    // First clean up any pre-existing duplicate (libraryId, path) rows in this library
+    let removed_dupes = deduplicate_library_items(db, library_id).await?;
+
     // 1. Discover books: files directly in `folder_path` are individual single-file books;
-    //    files in subdirectories are grouped by their containing directory.
+    //    files in subdirectories are grouped by their containing book directory (merging CD/Disc subfolders).
     let mut dir_groups: BTreeMap<PathBuf, DiscoveredBook> = BTreeMap::new();
     let mut single_files: Vec<DiscoveredBook> = Vec::new();
 
@@ -253,9 +400,9 @@ where
             continue;
         }
         let path = entry.path();
-        let parent = path.parent().unwrap_or(folder_path);
+        let immediate_parent = path.parent().unwrap_or(folder_path);
 
-        if parent == folder_path {
+        if immediate_parent == folder_path {
             if is_audio_file(path) {
                 single_files.push(DiscoveredBook {
                     item_path: path.to_path_buf(),
@@ -274,6 +421,24 @@ where
             continue;
         }
 
+        // If the file sits inside a multi-disc subfolder (e.g. `Book/CD1/track01.mp3`), merge into `Book/`
+        let book_root = {
+            let dir_name = immediate_parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if is_disc_subfolder(dir_name) {
+                let grand = immediate_parent.parent().unwrap_or(folder_path);
+                if grand != folder_path {
+                    grand
+                } else {
+                    immediate_parent
+                }
+            } else {
+                immediate_parent
+            }
+        };
+
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -283,9 +448,9 @@ where
 
         if is_audio_file(path) || is_ebook_file(path) || is_image_file(path) || is_meta_json {
             let group = dir_groups
-                .entry(parent.to_path_buf())
+                .entry(book_root.to_path_buf())
                 .or_insert_with(|| DiscoveredBook {
-                    item_path: parent.to_path_buf(),
+                    item_path: book_root.to_path_buf(),
                     is_file: false,
                     ..Default::default()
                 });
@@ -348,9 +513,12 @@ where
     }
 
     let mut stats = FolderScanStats {
+        removed: removed_dupes,
         total_found,
         ..Default::default()
     };
+    let mut discovered_paths: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(total_found);
 
     for (index, mut discovered) in books.into_iter().enumerate() {
         discovered.audio_files.sort();
@@ -358,6 +526,7 @@ where
         discovered.image_files.sort();
 
         let item_posix = to_posix_string(&discovered.item_path);
+        discovered_paths.insert(item_posix.clone());
         let rel_path = discovered
             .item_path
             .strip_prefix(folder_path)
@@ -985,15 +1154,203 @@ where
         });
     }
 
+    // Prune stale items in this folder that are no longer discovered (e.g. merged CD1/CD2 subfolders or deleted files).
+    // Safety guard: skip pruning if discovered_paths is empty (protects against temporarily unmounted shares).
+    if !discovered_paths.is_empty() {
+        let folder_rows = sqlx::query(
+            r#"SELECT id, mediaId, path, extraData
+               FROM libraryItems
+               WHERE libraryId = ? AND libraryFolderId = ? AND mediaType = 'book'"#,
+        )
+        .bind(library_id)
+        .bind(folder_id)
+        .fetch_all(db.read_pool())
+        .await
+        .unwrap_or_default();
+
+        let mut stale: Vec<(String, String)> = Vec::new();
+        for r in folder_rows {
+            let p: String = r
+                .try_get::<Option<String>, _>("path")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let extra_raw: Option<String> = r.try_get("extraData").ok().flatten();
+            let is_standalone_epub3 = extra_raw
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("isEpub3Standalone").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            if !is_standalone_epub3 && !p.is_empty() && !discovered_paths.contains(&p) {
+                stale.push((
+                    r.try_get::<String, _>("id").unwrap_or_default(),
+                    r.try_get::<String, _>("mediaId").unwrap_or_default(),
+                ));
+            }
+        }
+
+        if !stale.is_empty() {
+            let mut tx = db
+                .write_pool()
+                .begin()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            for (item_id, book_id) in &stale {
+                let _ = sqlx::query("DELETE FROM libraryItems WHERE id = ?")
+                    .bind(item_id)
+                    .execute(&mut *tx)
+                    .await;
+                let _ = sqlx::query("DELETE FROM bookAuthors WHERE bookId = ?")
+                    .bind(book_id)
+                    .execute(&mut *tx)
+                    .await;
+                let _ = sqlx::query("DELETE FROM bookSeries WHERE bookId = ?")
+                    .bind(book_id)
+                    .execute(&mut *tx)
+                    .await;
+                let _ = sqlx::query("DELETE FROM books WHERE id = ?")
+                    .bind(book_id)
+                    .execute(&mut *tx)
+                    .await;
+                stats.removed += 1;
+            }
+            let _ = sqlx::query(
+                "DELETE FROM authors WHERE libraryId = ? AND id NOT IN (SELECT DISTINCT authorId FROM bookAuthors)",
+            )
+            .bind(library_id)
+            .execute(&mut *tx)
+            .await;
+            let _ = sqlx::query(
+                "DELETE FROM series WHERE libraryId = ? AND id NOT IN (SELECT DISTINCT seriesId FROM bookSeries)",
+            )
+            .bind(library_id)
+            .execute(&mut *tx)
+            .await;
+            tx.commit()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            info!(
+                library_id = %library_id,
+                stale_removed = stale.len(),
+                "Pruned stale/merged library items during scan"
+            );
+        }
+    }
+
     info!(
         library_id = %library_id,
         folder = %folder_path.display(),
         added = stats.added,
         updated = stats.updated,
+        removed = stats.removed,
         skipped = stats.skipped,
         total = stats.total_found,
         "Completed book folder scan"
     );
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyshelf_core::SqliteConfig;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn deduplicates_existing_rows_and_merges_disc_subfolders() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite"), &SqliteConfig::default())
+            .await
+            .unwrap();
+        let lib = db.create_library("Books", "book", "audible").await.unwrap();
+        let lib_root = dir.path().join("audiobooks");
+        let folder_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO libraryFolders (id, path, libraryId) VALUES (?, ?, ?)")
+            .bind(&folder_id)
+            .bind(to_posix_string(&lib_root))
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        // Create multi-disc book: Author/Dune/CD1 + CD2 + cover.jpg
+        let dune_dir = lib_root.join("Frank Herbert").join("Dune");
+        std::fs::create_dir_all(dune_dir.join("CD1")).unwrap();
+        std::fs::create_dir_all(dune_dir.join("CD2")).unwrap();
+        std::fs::write(dune_dir.join("CD1").join("01.mp3"), b"audio1").unwrap();
+        std::fs::write(dune_dir.join("CD2").join("02.mp3"), b"audio2").unwrap();
+        std::fs::write(dune_dir.join("cover.jpg"), b"\xFF\xD8\xFF\xE0jpg").unwrap();
+
+        // Seed 3 duplicate rows for the exact same path (simulating earlier parallel scans)
+        let dune_posix = to_posix_string(&dune_dir);
+        for i in 0..3 {
+            let bid = Uuid::new_v4().to_string();
+            let iid = Uuid::new_v4().to_string();
+            let cover = if i == 0 {
+                Some(to_posix_string(&dune_dir.join("cover.jpg")))
+            } else {
+                None
+            };
+            sqlx::query(
+                "INSERT INTO books (id, title, explicit, coverPath, narrators, audioFiles, chapters, tags, genres) VALUES (?, 'Dune', 0, ?, '[]', '[]', '[]', '[]', '[]')",
+            )
+            .bind(&bid)
+            .bind(&cover)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO libraryItems (id, path, mediaId, mediaType, libraryId, libraryFolderId, title, extraData) VALUES (?, ?, ?, 'book', ?, ?, 'Dune', '{}')",
+            )
+            .bind(&iid)
+            .bind(&dune_posix)
+            .bind(&bid)
+            .bind(&lib.id)
+            .bind(&folder_id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+        }
+
+        let opts = BookScanOptions {
+            metadata_path: dir.path().join("metadata"),
+            force: false,
+        };
+        let stats = scan_book_library_folder_with_progress(
+            &db,
+            &lib.id,
+            &folder_id,
+            &lib_root,
+            &opts,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.removed, 2, "Expected 2 duplicate rows removed");
+        assert_eq!(
+            stats.total_found, 1,
+            "Expected CD1 + CD2 merged into 1 book"
+        );
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM libraryItems WHERE libraryId = ?")
+                .bind(&lib.id)
+                .fetch_one(db.read_pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+
+        let tracks_len: i64 = sqlx::query_scalar(
+            "SELECT json_array_length(b.audioFiles) FROM libraryItems li JOIN books b ON b.id = li.mediaId WHERE li.libraryId = ?",
+        )
+        .bind(&lib.id)
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            tracks_len, 2,
+            "Expected both CD1 & CD2 tracks on merged book"
+        );
+    }
 }

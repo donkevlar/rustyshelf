@@ -1780,6 +1780,7 @@ async fn scan_library(
         let started = std::time::Instant::now();
         let mut total_added = 0usize;
         let mut total_updated = 0usize;
+        let mut total_removed = 0usize;
         let mut total_skipped = 0usize;
         let mut scan_error: Option<String> = None;
 
@@ -1831,6 +1832,7 @@ async fn scan_library(
                 Ok(st) => {
                     total_added += st.added;
                     total_updated += st.updated;
+                    total_removed += st.removed;
                     total_skipped += st.skipped;
                 }
                 Err(e) => {
@@ -1879,13 +1881,14 @@ async fn scan_library(
 
         let elapsed = started.elapsed().as_secs_f64();
         let summary = format!(
-            "Scan complete: {total_added} added, {total_updated} updated, {total_skipped} unchanged ({elapsed:.1}s)"
+            "Scan complete: {total_added} added, {total_updated} updated, {total_removed} removed, {total_skipped} unchanged ({elapsed:.1}s)"
         );
         tracing::info!(
             library_id = %lib.id,
             library_name = %lib.name,
             added = total_added,
             updated = total_updated,
+            removed = total_removed,
             skipped = total_skipped,
             elapsed_s = format!("{elapsed:.2}"),
             "Library scan finished"
