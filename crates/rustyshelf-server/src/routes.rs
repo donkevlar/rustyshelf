@@ -307,7 +307,6 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/hls/{stream_id}/{filename}", get(serve_hls_file))
         .route("/public/branding/icon", get(serve_branding_icon))
         .nest("/api", api_router)
-        .layer(socket_layer)
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024));
 
     if state.config.allow_cors {
@@ -327,7 +326,9 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         }
     }
 
-    app.with_state(state)
+    // Apply Socket.IO layer AFTER fallback_service so /socket.io is always intercepted
+    // before Axum routes or static SPA ServeDir fallback can swallow it.
+    app.layer(socket_layer).with_state(state)
 }
 
 async fn ping() -> Json<Value> {

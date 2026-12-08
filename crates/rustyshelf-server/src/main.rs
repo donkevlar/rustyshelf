@@ -1126,4 +1126,46 @@ mod tests {
             .unwrap();
         assert_eq!(close_feed.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn socketio_intercepts_before_spa_fallback() {
+        let dir = tempdir().unwrap();
+        let web_dir = dir.path().join("web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("200.html"), "<html>SPA</html>").unwrap();
+
+        let cfg = Config {
+            config_path: dir.path().to_path_buf(),
+            metadata_path: dir.path().join("metadata"),
+            web_dist_path: Some(web_dir),
+            ..Default::default()
+        };
+        let db = Database::open(&cfg.db_path(), &cfg.sqlite).await.unwrap();
+        let (st, socket_layer) = state::AppState::new(cfg, db).await.unwrap();
+        let app = routes::build_router(st, socket_layer);
+
+        // Engine.IO v4 polling handshake must hit socketioxide, NOT ServeDir 200.html
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/socket.io/?EIO=4&transport=polling")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            axum::body::to_bytes(res.into_body(), 4096)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body.contains("\"sid\":"),
+            "Expected Engine.IO handshake, got: {body}"
+        );
+        assert!(!body.contains("<html>SPA</html>"));
+    }
 }
