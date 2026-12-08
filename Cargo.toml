@@ -7,6 +7,8 @@ members = [
     "crates/rustyshelf-media",
     "crates/rustyshelf-realtime",
     "crates/rustyshelf-scanner",
+    "crates/rustyshelf-epub3",
+    "crates/rustyshelf-notify",
     "crates/rustyshelf-server",
 ]
 
@@ -45,3 +47,6 @@ socketioxide = "0.19"
 notify = "8"
 notify-debouncer-full = "0.5"
 walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

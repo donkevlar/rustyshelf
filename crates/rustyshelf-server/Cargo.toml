@@ -15,6 +15,8 @@ rustyshelf-auth = { path = "../rustyshelf-auth" }
 rustyshelf-media = { path = "../rustyshelf-media" }
 rustyshelf-realtime = { path = "../rustyshelf-realtime" }
 rustyshelf-scanner = { path = "../rustyshelf-scanner" }
+rustyshelf-epub3 = { path = "../rustyshelf-epub3" }
+rustyshelf-notify = { path = "../rustyshelf-notify" }
 tokio.workspace = true
 axum.workspace = true
 tower.workspace = true

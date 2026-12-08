@@ -1,6 +1,6 @@
 use crate::state::{AdminUser, ApiError, AppState, AuthUser};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -10,8 +10,10 @@ use rustyshelf_auth::{hash_password, verify_password, TokenManager};
 use rustyshelf_core::models::{SERVER_VERSION, UPSTREAM_COMPAT_VERSION};
 use rustyshelf_core::rbac::AccessCheckItem;
 use rustyshelf_core::AppError;
+use rustyshelf_epub3::parse_epub3_media_overlays;
 use rustyshelf_media::range::mime_from_path;
 use rustyshelf_media::{serve_file_range, ActivePlaybackSession, AudioTrackEntry};
+use rustyshelf_notify::{fetch_audible_ratings_batch, fetch_audible_reviews};
 use rustyshelf_realtime::SocketIoLayer;
 use rustyshelf_scanner::{create_backup, list_backups, scan_book_library_folder};
 use serde::Deserialize;
@@ -50,6 +52,9 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/playlists", post(create_playlist))
         .route("/items/{id}", get(get_item).delete(delete_item))
         .route("/items/{id}/play", post(play_item))
+        .route("/items/{id}/epub3/manifest", get(get_item_epub3_manifest))
+        .route("/items/{id}/audible-rating", get(get_item_audible_rating))
+        .route("/items/{id}/audible-reviews", get(get_item_audible_reviews))
         .route("/items/batch/get", post(batch_get_items))
         .route("/session/{id}/sync", post(sync_playback_session))
         .route("/session/{id}/close", post(close_playback_session))
@@ -66,6 +71,7 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/logout", post(logout))
         .route("/auth/refresh", post(refresh_token))
         .route("/hls/{stream_id}/{filename}", get(serve_hls_file))
+        .route("/public/branding/icon", get(serve_branding_icon))
         .nest("/api", api_router)
         .layer(socket_layer)
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024));
@@ -1188,4 +1194,138 @@ async fn run_backup(
     Ok(Json(
         serde_json::to_value(created).unwrap_or_else(|_| json!({})),
     ))
+}
+
+// ========================
+// Phase 3: EPUB3 Read-Along, Audible Ratings & Branding Icon Security
+// ========================
+
+async fn get_item_epub3_manifest(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.is_admin_or_up() && !user.permissions.epub3_read_along {
+        return Err(ApiError(AppError::Forbidden(
+            "EPUB3 Read-Along permission required".to_string(),
+        )));
+    }
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+
+    let epub_path_str = item["epub3File"]["metadata"]["path"]
+        .as_str()
+        .or_else(|| item["media"]["ebookFile"]["metadata"]["path"].as_str())
+        .ok_or_else(|| ApiError(AppError::NotFound("No EPUB3 file attached".to_string())))?;
+
+    let manifest = parse_epub3_media_overlays(std::path::Path::new(epub_path_str))?;
+    Ok(Json(
+        serde_json::to_value(manifest).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn get_item_audible_rating(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+
+    if !item["audibleRating"].is_null() {
+        return Ok(Json(
+            json!({ "rating": item["audibleRating"], "cached": true }),
+        ));
+    }
+    let Some(asin) = item["media"]["metadata"]["asin"].as_str() else {
+        return Ok(Json(json!({ "rating": null, "cached": false })));
+    };
+    let fetched = fetch_audible_ratings_batch(&[asin.to_string()], Some("audible")).await;
+    let rating = fetched.into_values().next();
+    Ok(Json(json!({ "rating": rating, "cached": false })))
+}
+
+async fn get_item_audible_reviews(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+
+    let Some(asin) = item["media"]["metadata"]["asin"].as_str() else {
+        return Ok(Json(json!({ "reviews": [] })));
+    };
+    let reviews = fetch_audible_reviews(asin, Some("audible"), 10).await;
+    Ok(Json(json!({ "reviews": reviews })))
+}
+
+/// Serve uploaded custom branding icon with `nosniff` and strict sandbox CSP headers.
+async fn serve_branding_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let branding_dir = state.config.metadata_path.join("branding");
+    for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+        let candidate = branding_dir.join(format!("icon.{ext}"));
+        if candidate.exists() {
+            let mut resp = serve_file_range(&candidate, &headers)
+                .await
+                .map_err(ApiError)?;
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+            return Ok(resp);
+        }
+    }
+    Err(ApiError(AppError::NotFound(
+        "Branding icon not found".to_string(),
+    )))
 }
