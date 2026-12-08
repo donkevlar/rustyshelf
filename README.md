@@ -44,7 +44,7 @@
 ## Performance
 
 - **Cold startup:** ~9 ms (SQLite init + HTTP/Socket.IO listener ready)
-- **Dual SQLite pool:** Concurrent WAL read pool + serialized writer pool with tuned PRAGMAs (`WAL`, 64 MB page cache, 256 MB mmap, 10s busy timeout) and all 24 non-breaking `idx_absplus_*` indexes.
+- **Dual SQLite pool:** Concurrent WAL read pool + serialized writer pool with tuned PRAGMAs (`WAL`, 64 MB page cache, 256 MB mmap, 10s busy timeout) and 26 non-breaking `idx_absplus_*` indexes.
 
 ### 8,000-Book Benchmark Comparison
 
