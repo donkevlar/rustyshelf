@@ -3,7 +3,37 @@
 **RustyShelf** is a ground-up Rust re-implementation of **Audiobookshelf Plus** — a self-hosted audiobook, podcast, and EPUB3 Read-Along server — engineered to **feel the same**, **perform the same or better**, **follow the exact same security path**, and **migrate seamlessly from existing `absdatabase.sqlite` databases**.
 
 > [!NOTE]
-> **Status:** Planning & Architecture complete. Ready for 3-phase agentic implementation.
+> **Status:** Active Beta — Full Rust server, bundled Web UI, multi-arch GHCR Docker image (`ghcr.io/donkevlar/rustyshelf:latest`), and Unraid template (`unraid/rustyshelf.xml`) are ready.
+
+## Quick Start (Docker & Unraid)
+
+Multi-architecture (`linux/amd64`, `linux/arm64`) images with the bundled Web UI are published to GitHub Container Registry:
+
+```yaml
+services:
+  rustyshelf:
+    image: ghcr.io/donkevlar/rustyshelf:latest
+    container_name: rustyshelf
+    ports:
+      - "13378:80"
+    volumes:
+      - /path/to/audiobooks:/audiobooks
+      - /path/to/epub3:/epub3          # Optional: separate EPUB3 Read-Along folder
+      - /path/to/podcasts:/podcasts    # Optional: podcasts library
+      - /path/to/config:/config
+      - /path/to/metadata:/metadata
+    environment:
+      - TZ=America/New_York
+    restart: unless-stopped
+```
+
+- **Unraid Template:** [unraid/rustyshelf.xml](./unraid/rustyshelf.xml) (ready to copy into `donkevlar/Unraid-Docker-Templates`)
+- **Zero-Loss Migration CLI:**
+  ```bash
+  rustyshelf migrate inspect --db /config/absdatabase.sqlite
+  rustyshelf migrate run --db /config/absdatabase.sqlite --dry-run
+  rustyshelf migrate run --db /config/absdatabase.sqlite
+  ```
 
 ## Core Goals
 - **Drop-In Experience & Client Compatibility:** Wire-compatible REST API, Socket.IO real-time events, and web UI behavior — compatible with upstream Audiobookshelf mobile apps and the Audiobookshelf Plus Android app.

@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>rustyshelf</Name>
+  <Repository>ghcr.io/donkevlar/rustyshelf:latest</Repository>
+  <Registry>https://github.com/donkevlar/rustyshelf/pkgs/container/rustyshelf</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/donkevlar/rustyshelf/issues</Support>
+  <Project>https://github.com/donkevlar/rustyshelf</Project>
+  <Overview>RustyShelf is a ground-up Rust re-implementation of Audiobookshelf Plus — a fast, low-memory self-hosted audiobook and EPUB3 Read-Along server.&#xD;
+&#xD;
+Features:&#xD;
+- Drop-in compatibility with existing Audiobookshelf / Audiobookshelf Plus absdatabase.sqlite databases (zero data loss)&#xD;
+- Full Web UI bundled + compatible with both upstream Audiobookshelf mobile apps and the Audiobookshelf Plus Android app&#xD;
+- Strict-validated EPUB3 Read-Along (SMIL 3.0 Media Overlays + fast ?lite=1 streaming)&#xD;
+- Audible ratings &amp; reviews, Personal 5-star ratings, Server average ratings, and Library Home Customizer&#xD;
+- Native Discord Rich Embeds, Generic Webhooks, Apprise, SMTP Send-to-Kindle, and background Cron Scheduler&#xD;
+- Audio Tools (M4B merge + chapterized FFMETADATA1 tag embedding) and zero-DB HTTP 206 Range streaming</Overview>
+  <Category>MediaApp:Books MediaServer:Books</Category>
+  <WebUI>http://[IP]:[PORT:80]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/donkevlar/Unraid-Docker-Templates/master/rustyshelf.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/donkevlar/audiobookshelf-plus/master/client/static/icon.svg</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="WebUI Port" Target="80" Default="13378" Mode="tcp" Description="Web UI and API port" Type="Port" Display="always" Required="true" Mask="false">13378</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/rustyshelf/config" Mode="rw" Description="Stores absdatabase.sqlite and server configuration (point to a copy of your existing Audiobookshelf config to migrate)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/rustyshelf/config</Config>
+  <Config Name="Metadata" Target="/metadata" Default="/mnt/user/appdata/rustyshelf/metadata" Mode="rw" Description="Stores covers, audio cache, HLS streams, branding icons, and backups" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/rustyshelf/metadata</Config>
+  <Config Name="Audiobooks" Target="/audiobooks" Default="/mnt/user/media/audiobooks" Mode="rw" Description="Primary audiobooks library folder" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/media/audiobooks</Config>
+  <Config Name="EPUB3 Read-Along" Target="/epub3" Default="" Mode="rw" Description="Optional separate folder for EPUB3 Read-Along files (must not overlap your audiobooks folder)" Type="Path" Display="always" Required="false" Mask="false"/>
+  <Config Name="Podcasts" Target="/podcasts" Default="" Mode="rw" Description="Optional podcasts library folder" Type="Path" Display="always" Required="false" Mask="false"/>
+  <Config Name="Timezone" Target="TZ" Default="America/New_York" Mode="" Description="Container timezone (e.g. America/New_York, UTC)" Type="Variable" Display="always" Required="false" Mask="false">America/New_York</Config>
+  <Config Name="SQLite Journal Mode" Target="SQLITE_JOURNAL_MODE" Default="WAL" Mode="" Description="SQLite journal mode (WAL recommended; set to DELETE if /config is on an NFSv3 share)" Type="Variable" Display="advanced" Required="false" Mask="false">WAL</Config>
+  <Config Name="SQLite Cache Size" Target="SQLITE_CACHE_SIZE" Default="-65536" Mode="" Description="SQLite page cache size in KiB when negative (-65536 = 64 MB)" Type="Variable" Display="advanced" Required="false" Mask="false">-65536</Config>
+  <Config Name="SQLite Mmap Size" Target="SQLITE_MMAP_SIZE" Default="268435456" Mode="" Description="SQLite memory-mapped I/O size in bytes (268435456 = 256 MB)" Type="Variable" Display="advanced" Required="false" Mask="false">268435456</Config>
+  <Config Name="SQLite Busy Timeout" Target="SQLITE_BUSY_TIMEOUT" Default="10000" Mode="" Description="SQLite busy timeout in milliseconds" Type="Variable" Display="advanced" Required="false" Mask="false">10000</Config>
+  <Config Name="Allow CORS" Target="ALLOW_CORS" Default="false" Mode="" Description="Set to true to allow cross-origin browser requests" Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Auth Rate Limit Max" Target="RATE_LIMIT_AUTH_MAX" Default="20" Mode="" Description="Maximum failed login attempts per 10-minute window (0 to disable)" Type="Variable" Display="advanced" Required="false" Mask="false">20</Config>
+  <Config Name="Log Filter" Target="RUST_LOG" Default="rustyshelf=info,tower_http=info" Mode="" Description="Tracing log filter (e.g. rustyshelf=debug,tower_http=info)" Type="Variable" Display="advanced" Required="false" Mask="false">rustyshelf=info,tower_http=info</Config>
+</Container>
