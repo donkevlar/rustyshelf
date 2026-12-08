@@ -2238,6 +2238,7 @@ dependencies = [
 name = "rustyshelf-db"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "hex",
  "rand 0.8.8",
@@ -2260,7 +2261,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
  "zip",
 ]
 
@@ -2318,6 +2318,7 @@ dependencies = [
  "notify-debouncer-full",
  "rustyshelf-core",
  "rustyshelf-db",
+ "rustyshelf-epub3",
  "rustyshelf-media",
  "serde",
  "serde_json",

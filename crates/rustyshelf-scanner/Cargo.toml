@@ -8,6 +8,7 @@ license.workspace = true
 rustyshelf-core = { path = "../rustyshelf-core" }
 rustyshelf-db = { path = "../rustyshelf-db" }
 rustyshelf-media = { path = "../rustyshelf-media" }
+rustyshelf-epub3 = { path = "../rustyshelf-epub3" }
 tokio.workspace = true
 sqlx.workspace = true
 serde.workspace = true

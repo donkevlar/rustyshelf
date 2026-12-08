@@ -4,6 +4,7 @@ pub mod migrate;
 pub mod queries;
 pub mod repos;
 pub mod schema;
+pub mod shelves;
 
 use rustyshelf_core::{AppError, AppResult, SqliteConfig};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};

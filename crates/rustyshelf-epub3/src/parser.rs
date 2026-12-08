@@ -408,6 +408,56 @@ pub fn create_audio_stripped_epub(src_epub: &Path, dst_epub: &Path) -> AppResult
     Ok(stripped_any)
 }
 
+/// Extract an embedded SMIL audio track (by 0-based `track_index`) from an EPUB3 archive into
+/// `cache_dir` (idempotent: reuses cached file if already extracted).
+pub fn extract_audio_track_to_file(
+    epub_path: &Path,
+    track_index: usize,
+    cache_dir: &Path,
+) -> AppResult<std::path::PathBuf> {
+    let manifest = parse_epub3_media_overlays(epub_path)?;
+    let track = manifest
+        .audio_tracks
+        .get(track_index)
+        .ok_or_else(|| AppError::NotFound(format!("Audio track {track_index} not found")))?;
+    if !track.exists_in_archive {
+        return Err(AppError::NotFound(format!(
+            "Embedded audio entry \"{}\" is missing from archive",
+            track.href
+        )));
+    }
+
+    let ext = Path::new(&track.href)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp3");
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| AppError::Internal(format!("Failed to create audio cache dir: {e}")))?;
+    let out_path = cache_dir.join(format!("track-{track_index}.{ext}"));
+    if out_path.exists() {
+        return Ok(out_path);
+    }
+
+    let file = File::open(epub_path)
+        .map_err(|e| AppError::NotFound(format!("Failed to open EPUB: {e}")))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| AppError::BadRequest("Invalid EPUB archive".to_string()))?;
+    let mut entry = archive
+        .by_name(&track.href)
+        .map_err(|_| AppError::NotFound("Audio track entry missing".to_string()))?;
+
+    let tmp_path = cache_dir.join(format!("track-{track_index}.{ext}.tmp"));
+    let mut out = File::create(&tmp_path)
+        .map_err(|e| AppError::Internal(format!("Failed to create temp audio file: {e}")))?;
+    std::io::copy(&mut entry, &mut out)
+        .map_err(|e| AppError::Internal(format!("Failed to extract audio track: {e}")))?;
+    drop(out);
+    std::fs::rename(&tmp_path, &out_path)
+        .map_err(|e| AppError::Internal(format!("Failed to finalize extracted track: {e}")))?;
+
+    Ok(out_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

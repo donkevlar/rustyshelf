@@ -28,6 +28,11 @@ enum Commands {
         #[command(subcommand)]
         action: MigrateAction,
     },
+    /// Run a synthetic SQLite performance benchmark (default: 2000 books)
+    Benchmark {
+        #[arg(long, default_value_t = 2000)]
+        books: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -85,8 +90,127 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
+        Commands::Benchmark { books } => {
+            run_benchmark(books).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn run_benchmark(num_books: usize) -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rustyshelf-bench-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("bench.sqlite");
+    let db = Database::open(&db_path, &rustyshelf_core::SqliteConfig::default()).await?;
+    let user = db.create_user("bench", None, "$2b$10$hash", "root").await?;
+    let lib = db
+        .create_library("Bench Library", "book", "audible")
+        .await?;
+
+    let seed_start = std::time::Instant::now();
+    let mut tx = db.write_pool().begin().await?;
+    let mut author_ids = Vec::new();
+    for a in 0..(num_books / 10).max(10) {
+        let aid = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO authors (id, name, lastFirst, libraryId) VALUES (?, ?, ?, ?)")
+            .bind(&aid)
+            .bind(format!("Author {a:04}"))
+            .bind(format!("{a:04}, Author"))
+            .bind(&lib.id)
+            .execute(&mut *tx)
+            .await?;
+        author_ids.push(aid);
+    }
+    for i in 0..num_books {
+        let bid = uuid::Uuid::new_v4().to_string();
+        let li_id = uuid::Uuid::new_v4().to_string();
+        let aid = &author_ids[i % author_ids.len()];
+        let genre = if i % 2 == 0 {
+            "[\"Sci-Fi\",\"Adventure\"]"
+        } else {
+            "[\"Fantasy\"]"
+        };
+        let rating = 3.5 + ((i % 15) as f64) * 0.1;
+        let extra = serde_json::json!({
+            "audibleRating": { "averageRating": rating, "numRatings": 1000 + i }
+        });
+        sqlx::query("INSERT INTO books (id, title, titleIgnorePrefix, duration, explicit, genres, tags, narrators) VALUES (?, ?, ?, ?, 0, ?, '[]', '[\"Ray Porter\"]')")
+            .bind(&bid)
+            .bind(format!("Book Title {i:05}"))
+            .bind(format!("Book Title {i:05}"))
+            .bind(3600.0 + (i as f64) * 10.0)
+            .bind(genre)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO libraryItems (id, mediaId, mediaType, libraryId, title, authorNamesFirstLast, extraData) VALUES (?, ?, 'book', ?, ?, ?, ?)")
+            .bind(&li_id)
+            .bind(&bid)
+            .bind(&lib.id)
+            .bind(format!("Book Title {i:05}"))
+            .bind(format!("Author {:04}", i % author_ids.len()))
+            .bind(extra.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO bookAuthors (id, bookId, authorId) VALUES (?, ?, ?)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&bid)
+            .bind(aid)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    sqlx::query("ANALYZE").execute(db.write_pool()).await?;
+    println!(
+        "Seeded {num_books} books in {:.1} ms",
+        seed_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let t = std::time::Instant::now();
+    let _ = db.get_library_authors_paginated(&lib.id, 50, 0).await?;
+    println!("Authors page: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+
+    let t = std::time::Instant::now();
+    let _ = db.get_library_narrators(&lib.id).await?;
+    println!(
+        "Narrators page: {:.2} ms",
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let t = std::time::Instant::now();
+    let _ = db.get_library_filter_data(&lib.id).await?;
+    println!(
+        "FilterData (cold): {:.2} ms",
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let t = std::time::Instant::now();
+    let _ = db.search_library(&lib.id, "Book Title 00", 12).await?;
+    println!("Live search: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+
+    let t = std::time::Instant::now();
+    let _ = db
+        .get_books_for_custom_shelf(
+            &lib.id,
+            &user,
+            &serde_json::json!({
+                "limit": 12,
+                "sortBy": "audibleRating",
+                "sortDesc": true,
+                "filter": {
+                    "rulesMatch": "all",
+                    "rules": [{ "field": "genre", "operator": "contains", "value": "sci-fi" }]
+                }
+            }),
+        )
+        .await?;
+    println!(
+        "Custom filtered shelf: {:.2} ms",
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+
+    db.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
