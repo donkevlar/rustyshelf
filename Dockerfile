@@ -4,7 +4,7 @@
 FROM --platform=$BUILDPLATFORM node:24-alpine AS web-builder
 ARG WEB_UI_REPO=https://github.com/donkevlar/audiobookshelf-plus.git
 ARG WEB_UI_REF=master
-RUN apk add --no-cache git librsvg
+RUN apk add --no-cache git rsvg-convert
 WORKDIR /web
 RUN git clone --depth 1 --branch "${WEB_UI_REF}" "${WEB_UI_REPO}" /web/repo
 WORKDIR /web/repo/client
