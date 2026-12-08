@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 FROM rust:alpine AS builder
-RUN apk add --no-cache musl-dev pkgconfig
+RUN apk add --no-cache musl-dev gcc pkgconfig
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
