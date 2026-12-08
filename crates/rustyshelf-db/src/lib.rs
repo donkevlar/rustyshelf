@@ -1,4 +1,7 @@
+#![recursion_limit = "256"]
+
 pub mod migrate;
+pub mod queries;
 pub mod repos;
 pub mod schema;
 

@@ -1,7 +1,7 @@
 use crate::state::{AdminUser, ApiError, AppState, AuthUser};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use rustyshelf_auth::tokens::REFRESH_TOKEN_TTL_DAYS;
@@ -18,13 +18,32 @@ pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
         .route("/me", get(get_me))
         .route("/me/password", patch(change_my_password))
+        .route("/me/sessions", get(list_my_sessions))
+        .route("/me/sessions/{id}", delete(delete_my_session))
+        .route("/me/progress", get(get_my_progress))
+        .route("/me/progress/{id}", patch(upsert_my_progress))
         .route("/me/item/{id}/rating", patch(update_my_book_rating))
         .route("/users", get(list_users).post(create_user))
         .route("/libraries", get(list_libraries).post(create_library))
         .route("/libraries/{id}", get(get_library))
         .route("/libraries/{id}/items", get(get_library_items))
+        .route(
+            "/libraries/{id}/personalized",
+            get(get_library_personalized),
+        )
         .route("/libraries/{id}/authors", get(get_library_authors))
-        .route("/libraries/{id}/narrators", get(get_library_narrators));
+        .route("/libraries/{id}/narrators", get(get_library_narrators))
+        .route("/libraries/{id}/series", get(get_library_series))
+        .route("/libraries/{id}/filterdata", get(get_library_filter_data))
+        .route("/libraries/{id}/search", get(search_library))
+        .route("/libraries/{id}/stats", get(get_library_stats))
+        .route("/libraries/{id}/collections", get(get_library_collections))
+        .route("/libraries/{id}/playlists", get(get_library_playlists))
+        .route("/collections", post(create_collection))
+        .route("/playlists", post(create_playlist))
+        .route("/items/{id}", get(get_item).delete(delete_item))
+        .route("/items/batch/get", post(batch_get_items))
+        .route("/authors/{id}", get(get_author).patch(update_author));
 
     let mut app = Router::new()
         .route("/ping", get(ping))
@@ -568,4 +587,338 @@ async fn get_library_narrators(
     }
     let narrators = state.db.get_library_narrators(&id).await?;
     Ok(Json(json!({ "narrators": narrators })))
+}
+
+async fn list_my_sessions(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    let sessions = state.db.list_active_sessions_for_user(&user.id).await?;
+    Ok(Json(json!({
+        "total": sessions.len(),
+        "sessions": sessions
+    })))
+}
+
+async fn delete_my_session(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if user.is_guest() {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let deleted = state
+        .db
+        .delete_session_for_user(&session_id, &user.id)
+        .await?;
+    if deleted == 0 {
+        return Err(ApiError(AppError::NotFound(
+            "Session not found".to_string(),
+        )));
+    }
+    Ok(StatusCode::OK)
+}
+
+async fn get_my_progress(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    let media_progress = state.db.get_user_media_progress(&user.id).await?;
+    Ok(Json(json!({ "mediaProgress": media_progress })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertProgressPayload {
+    duration: Option<f64>,
+    current_time: Option<f64>,
+    is_finished: Option<bool>,
+}
+
+async fn upsert_my_progress(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(item_id): Path<String>,
+    Json(payload): Json<UpsertProgressPayload>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .db
+        .upsert_media_progress(
+            &user.id,
+            &item_id,
+            payload.duration.unwrap_or(0.0),
+            payload.current_time.unwrap_or(0.0),
+            payload.is_finished.unwrap_or(false),
+        )
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct PersonalizedQuery {
+    include: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn get_library_personalized(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<PersonalizedQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let include_collections = q
+        .include
+        .as_deref()
+        .map(|s| s.split(',').any(|p| p.trim() == "collections"))
+        .unwrap_or(false);
+    let limit = q.limit.unwrap_or(10).clamp(1, 50);
+    let shelves = state
+        .db
+        .get_library_personalized(&id, &user, include_collections, limit)
+        .await?;
+    Ok(Json(Value::Array(shelves)))
+}
+
+async fn get_library_series(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let page = q.page.unwrap_or(0).max(0);
+    let (results, total) = state
+        .db
+        .get_library_series_paginated(&id, limit, page * limit)
+        .await?;
+    Ok(Json(json!({
+        "results": results,
+        "total": total,
+        "limit": limit,
+        "page": page
+    })))
+}
+
+async fn get_library_filter_data(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    Ok(Json(state.db.get_library_filter_data(&id).await?))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn search_library(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let query = q.q.unwrap_or_default();
+    let limit = q.limit.unwrap_or(12).clamp(1, 100);
+    Ok(Json(state.db.search_library(&id, &query, limit).await?))
+}
+
+async fn get_library_stats(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    Ok(Json(state.db.get_library_stats(&id).await?))
+}
+
+async fn get_library_collections(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let results = state.db.list_collections(&id).await?;
+    Ok(Json(json!({ "results": results, "total": results.len() })))
+}
+
+async fn get_library_playlists(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let results = state.db.list_playlists(&id, &user.id).await?;
+    Ok(Json(json!({ "results": results, "total": results.len() })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCollectionPayload {
+    library_id: String,
+    name: String,
+    description: Option<String>,
+}
+
+async fn create_collection(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Json(payload): Json<CreateCollectionPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let col = state
+        .db
+        .create_collection(
+            &payload.library_id,
+            payload.name.trim(),
+            payload.description.as_deref(),
+        )
+        .await?;
+    Ok(Json(col))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePlaylistPayload {
+    library_id: String,
+    name: String,
+    description: Option<String>,
+}
+
+async fn create_playlist(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(payload): Json<CreatePlaylistPayload>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_access_library(&payload.library_id) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let pl = state
+        .db
+        .create_playlist(
+            &payload.library_id,
+            &user.id,
+            payload.name.trim(),
+            payload.description.as_deref(),
+        )
+        .await?;
+    Ok(Json(pl))
+}
+
+async fn get_item(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+    Ok(Json(item))
+}
+
+async fn delete_item(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !user.can_delete() {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    state.db.delete_library_item_by_id(&id).await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchIdsPayload {
+    library_item_ids: Vec<String>,
+}
+
+async fn batch_get_items(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(payload): Json<BatchIdsPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let items = state
+        .db
+        .batch_get_items_for_user(&user, &payload.library_item_ids)
+        .await?;
+    Ok(Json(json!({ "libraryItems": items })))
+}
+
+async fn get_author(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let author = state
+        .db
+        .get_author_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Author not found".to_string())))?;
+    Ok(Json(author))
+}
+
+#[derive(Deserialize)]
+struct UpdateAuthorPayload {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+async fn update_author(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateAuthorPayload>,
+) -> Result<Json<Value>, ApiError> {
+    if !user.can_update() {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+    let author = state
+        .db
+        .update_author_description(&id, payload.name.as_deref(), payload.description.as_deref())
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Author not found".to_string())))?;
+    Ok(Json(json!({ "author": author, "updated": true })))
 }

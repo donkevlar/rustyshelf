@@ -254,4 +254,157 @@ mod tests {
             .unwrap();
         assert_eq!(r429.status(), StatusCode::TOO_MANY_REQUESTS);
     }
+
+    #[tokio::test]
+    async fn enforces_batch_rbac_expanded_superset_and_html_sanitization() {
+        let (app, db, _dir) = test_app().await;
+
+        // Seed admin & restricted non-admin user (no explicit content)
+        let root_pash = rustyshelf_auth::hash_password("pass").unwrap();
+        let root = db
+            .create_user("root", None, &root_pash, "root")
+            .await
+            .unwrap();
+        let limited = db
+            .create_user("limited", None, &root_pash, "user")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET permissions = ? WHERE id = ?")
+            .bind(
+                json!({
+                    "accessAllLibraries": true,
+                    "accessAllTags": true,
+                    "accessExplicitContent": false
+                })
+                .to_string(),
+            )
+            .bind(&limited.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        let jwt_secret = db.get_or_init_jwt_secret().await.unwrap();
+        let tm = rustyshelf_auth::TokenManager::new(&jwt_secret);
+        let root_tok = tm.generate_access_token(&root.id, &root.username).unwrap();
+        let limited_tok = tm
+            .generate_access_token(&limited.id, &limited.username)
+            .unwrap();
+
+        let lib = db.create_library("Books", "book", "audible").await.unwrap();
+        let book_id = uuid::Uuid::new_v4().to_string();
+        let item_id = uuid::Uuid::new_v4().to_string();
+        let author_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO authors (id, name, libraryId) VALUES (?, 'Frank Herbert', ?)")
+            .bind(&author_id)
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO books (id, title, explicit, tags, genres, narrators) VALUES (?, 'Explicit Book', 1, '[]', '[\"Sci-Fi\"]', '[\"Narrator\"]')")
+            .bind(&book_id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO libraryItems (id, mediaId, mediaType, libraryId, title, extraData) VALUES (?, ?, 'book', ?, 'Explicit Book', '{}')")
+            .bind(&item_id)
+            .bind(&book_id)
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        // Batch get returns 403 for restricted user on explicit item
+        let res403 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/items/batch/get")
+                    .header("authorization", format!("Bearer {limited_tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "libraryItemIds": [item_id] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res403.status(), StatusCode::FORBIDDEN);
+
+        // Expanded item is a strict superset of minified item keys
+        let min_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/libraries/{}/items", lib.id))
+                    .header("authorization", format!("Bearer {root_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let min_json = body_json(min_res).await;
+        let min_obj = min_json["results"][0].as_object().unwrap();
+
+        let exp_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/items/{item_id}"))
+                    .header("authorization", format!("Bearer {root_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_res.status(), StatusCode::OK);
+        let exp_json = body_json(exp_res).await;
+        let exp_obj = exp_json.as_object().unwrap();
+        for key in min_obj.keys() {
+            assert!(
+                exp_obj.contains_key(key),
+                "Expanded item missing minified key: {key}"
+            );
+        }
+
+        // Author PATCH sanitizes XSS script tags
+        let auth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/authors/{author_id}"))
+                    .header("authorization", format!("Bearer {root_tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "description": "<p>Legend</p><script>evil()</script>" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_res.status(), StatusCode::OK);
+        let auth_json = body_json(auth_res).await;
+        let desc = auth_json["author"]["description"].as_str().unwrap();
+        assert!(desc.contains("<p>Legend</p>"));
+        assert!(!desc.contains("<script>"));
+
+        // Personalized shelves, filterdata, search, stats all return 200
+        for path in [
+            format!("/api/libraries/{}/personalized", lib.id),
+            format!("/api/libraries/{}/filterdata", lib.id),
+            format!("/api/libraries/{}/search?q=Explicit", lib.id),
+            format!("/api/libraries/{}/stats", lib.id),
+            format!("/api/libraries/{}/series", lib.id),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("authorization", format!("Bearer {root_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "Failed on {path}");
+        }
+    }
 }

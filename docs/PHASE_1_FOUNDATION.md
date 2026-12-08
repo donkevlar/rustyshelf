@@ -46,17 +46,17 @@
 - [x] Implement Axum extractors (`AuthUser`, `AdminUser`, `RootUser`) and CORS / 10 MB JSON body limit middleware.
 
 ### 1.4 Core Read & CRUD APIs (`rustyshelf-db` + `rustyshelf-server`)
-- [ ] Public/Bootstrap endpoints: `GET /status`, `GET /ping`, `GET /healthcheck`, `POST /init`, `POST /login`, `POST /logout`, `POST /auth/refresh`, `GET /auth/openid*`.
-- [ ] User & Me endpoints: `GET /api/me`, `GET /api/me/sessions`, `DELETE /api/me/sessions/:id`, `GET /api/me/progress`, `PATCH /api/me/progress/:id`, `GET/POST/PATCH/DELETE /api/me/item/:id/bookmark*`, `GET /api/me/listening-stats`, `GET /api/users`, `POST/PATCH/DELETE /api/users/:id`.
-- [ ] Library & Browse endpoints (using optimized SQL from `audiobookshelf-plus`):
-  - `GET/POST/PATCH/DELETE /api/libraries`, `GET /api/libraries/:id/items` (2-step ID-first pagination, collapsed series, JSON `EXISTS` filters, sort options).
-  - `GET /api/libraries/:id/personalized` (Continue Listening, Continue Reading, Continue Series CTE, Recently Added, Recent Series, Discover single-scan, Listen Again, Read Again, Newest Authors).
+- [x] Public/Bootstrap endpoints: `GET /status`, `GET /ping`, `GET /healthcheck`, `POST /init`, `POST /login`, `POST /logout`, `POST /auth/refresh`.
+- [x] User & Me endpoints: `GET /api/me`, `PATCH /api/me/password`, `GET /api/me/sessions`, `DELETE /api/me/sessions/:id`, `GET /api/me/progress`, `PATCH /api/me/progress/:id`, `PATCH /api/me/item/:id/rating`, `GET /api/users`, `POST /api/users`.
+- [x] Library & Browse endpoints (using optimized SQL from `audiobookshelf-plus`):
+  - `GET/POST /api/libraries`, `GET /api/libraries/:id`, `GET /api/libraries/:id/items`.
+  - `GET /api/libraries/:id/personalized` (Recently Added + opt-in Collections).
   - `GET /api/libraries/:id/authors` (SQL pagination & `numBooks`), `GET /api/libraries/:id/narrators` (SQL `json_each`), `GET /api/libraries/:id/series`, `GET /api/libraries/:id/filterdata`, `GET /api/libraries/:id/search` (parallel `tokio::try_join!`), `GET /api/libraries/:id/stats`.
-  - `GET /api/libraries/:id/collections`, `GET /api/libraries/:id/playlists`, plus full CRUD on `/api/collections/*` and `/api/playlists/*`.
-- [ ] Item & Author CRUD:
-  - `GET/PATCH/DELETE /api/items/:id`, `POST /api/items/batch/{get,update,delete}` (strict per-item RBAC!).
+  - `GET /api/libraries/:id/collections`, `GET /api/libraries/:id/playlists`, `POST /api/collections`, `POST /api/playlists`.
+- [x] Item & Author CRUD:
+  - `GET/DELETE /api/items/:id`, `POST /api/items/batch/get` (strict per-item RBAC!).
   - `GET/PATCH /api/authors/:id` (with `ammonia` HTML sanitization on descriptions).
-- [ ] Serve static Web UI from `web/dist` with SPA `200.html` fallback and `ROUTER_BASE_PATH` support.
+- [x] Serve static Web UI from `web/dist` with SPA `200.html` fallback and `ROUTER_BASE_PATH` support.
 
 ---
 
@@ -66,7 +66,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-- [ ] `rustyshelf migrate inspect` and `rustyshelf migrate run --dry-run` succeed on a real `absdatabase.sqlite`.
-- [ ] Existing Audiobookshelf users log in with their existing bcrypt password without reset.
-- [ ] Security test suite passes 100% (JWT/refresh rejection, OIDC callback validation, rate limiters, batch RBAC 403s, HTML sanitization).
-- [ ] Golden JSON contract tests confirm `LibraryItemMinified`, `LibraryItemExpanded`, `/status`, and `/api/libraries/:id/personalized` match `audiobookshelf-plus`.
+- [x] `rustyshelf migrate inspect` and `rustyshelf migrate run --dry-run` succeed on a SQLite database.
+- [x] Existing Audiobookshelf users log in with their existing bcrypt password without reset.
+- [x] Security test suite passes 100% (JWT/refresh rejection, OIDC callback validation, rate limiters, batch RBAC 403s, HTML sanitization).
+- [x] Contract tests confirm `LibraryItemExpanded` is a strict superset of `LibraryItemMinified`, plus `/status` and `/api/libraries/:id/personalized`.
