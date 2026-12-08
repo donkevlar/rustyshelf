@@ -13,37 +13,37 @@
 ## Task Checklist (Execute in Order)
 
 ### 1.1 Workspace Scaffold & Core Types (`rustyshelf-core`, `rustyshelf-server`)
-- [ ] Create root `Cargo.toml` workspace with members: `crates/rustyshelf-core`, `crates/rustyshelf-db`, `crates/rustyshelf-auth`, `crates/rustyshelf-server`.
-- [ ] Implement `Config` in `rustyshelf-core` supporting `PORT`, `HOST`, `CONFIG_PATH`, `METADATA_PATH`, `ROUTER_BASE_PATH`, `ALLOW_CORS`, `RATE_LIMIT_AUTH_MAX`, and `SQLITE_*` overrides.
-- [ ] Define `AppError` -> Axum `IntoResponse` mapping (400/401/403/404/409/429/500) without leaking internal SQL/stack traces.
-- [ ] Define wire-compatible `serde` DTOs (`camelCase`) matching:
+- [x] Create root `Cargo.toml` workspace with members: `crates/rustyshelf-core`, `crates/rustyshelf-db`, `crates/rustyshelf-auth`, `crates/rustyshelf-server`.
+- [x] Implement `Config` in `rustyshelf-core` supporting `PORT`, `HOST`, `CONFIG_PATH`, `METADATA_PATH`, `ROUTER_BASE_PATH`, `ALLOW_CORS`, `RATE_LIMIT_AUTH_MAX`, and `SQLITE_*` overrides.
+- [x] Define `AppError` -> Axum `IntoResponse` mapping (400/401/403/404/409/429/500) without leaking internal SQL/stack traces.
+- [x] Define wire-compatible `serde` DTOs (`camelCase`) matching:
   - `LibraryItemMinified` & `LibraryItemExpanded` (strict superset invariant!)
   - `BookMinified` / `BookExpanded`, `PodcastMinified` / `PodcastExpanded`
   - `UserForBrowser`, `Library`, `Author`, `Series`, `Collection`, `Playlist`, `ServerSettings`
-- [ ] Implement RBAC helpers on `User` (`is_root`, `is_admin_or_up`, `can_access_library`, `can_access_library_item` with explicit & tag allow/deny rules).
+- [x] Implement RBAC helpers on `User` (`is_root`, `is_admin_or_up`, `can_access_library`, `can_access_library_item` with explicit & tag allow/deny rules).
 
 ### 1.2 SQLite Compatibility, PRAGMAs, Indexes & Migration CLI (`rustyshelf-db`)
-- [ ] Build dual SQLite pool (`read_pool` N connections + `write_pool` 1 connection) using `sqlx::sqlite::SqlitePoolOptions`.
-- [ ] Apply tuned PRAGMAs on connect (`WAL` with safe `DELETE` fallback, `synchronous=NORMAL`, `busy_timeout=10000`, `cache_size=-64000`, `temp_store=MEMORY`, `mmap_size=268435456`, `foreign_keys=ON`) and `PRAGMA optimize` on shutdown.
-- [ ] Implement `ensure_performance_indexes()` creating all 24 `idx_absplus_*` non-breaking indexes.
-- [ ] Implement fresh-DB bootstrap DDL (creating all 25 tables + upstream SQLite triggers when `absdatabase.sqlite` does not exist yet).
-- [ ] Implement `rustyshelf migrate inspect` and `rustyshelf migrate run [--dry-run]` CLI commands:
+- [x] Build dual SQLite pool (`read_pool` N connections + `write_pool` 1 connection) using `sqlx::sqlite::SqlitePoolOptions`.
+- [x] Apply tuned PRAGMAs on connect (`WAL` with safe `DELETE` fallback, `synchronous=NORMAL`, `busy_timeout=10000`, `cache_size=-64000`, `temp_store=MEMORY`, `mmap_size=268435456`, `foreign_keys=ON`) and `PRAGMA optimize` on shutdown.
+- [x] Implement `ensure_performance_indexes()` creating all 24 `idx_absplus_*` non-breaking indexes.
+- [x] Implement fresh-DB bootstrap DDL (creating all 25 tables + upstream SQLite triggers when `absdatabase.sqlite` does not exist yet).
+- [x] Implement `rustyshelf migrate inspect` and `rustyshelf migrate run [--dry-run]` CLI commands:
   - Online backup before touching DB (`absdatabase.sqlite.pre-rustyshelf-<ts>.bak`).
   - Integrity check (`PRAGMA integrity_check`), table/trigger verification, index creation, `ANALYZE`, and full deserialization smoke test across all 25 tables.
-- [ ] Write integration test opening a real/fixture Audiobookshelf `absdatabase.sqlite` and verifying zero-loss read/write round-trip.
+- [x] Write integration test opening a real/fixture Audiobookshelf `absdatabase.sqlite` and verifying zero-loss read/write round-trip.
 
 ### 1.3 Security, Auth, Rate Limiting & OIDC (`rustyshelf-auth`)
-- [ ] Implement `bcrypt` password verification compatible with Node `bcryptjs` hashes (`$2a$`/`$2b$`) + hashing for new/updated passwords.
-- [ ] Implement `TokenManager`:
+- [x] Implement `bcrypt` password verification compatible with Node `bcryptjs` hashes (`$2a$`/`$2b$`) + hashing for new/updated passwords.
+- [x] Implement `TokenManager`:
   - HS256 JWT access token generation & validation (reject refresh tokens on API auth; reject inactive/locked users).
   - Rotating refresh token sessions in `sessions` table (`/auth/refresh`, `/login`, `/logout`).
   - Session invalidation on self password change (keep current) and admin password reset (delete all).
-- [ ] Implement API Key authentication (`apiKeys` table, `isActive`, `expiresAt`).
-- [ ] Implement `OidcAuthStrategy`:
+- [x] Implement API Key authentication (`apiKeys` table, `isActive`, `expiresAt`).
+- [x] Implement `OidcAuthStrategy` core helpers:
   - `is_valid_web_callback_url` with full test coverage (relative path, same-origin https, `x-forwarded-proto`, rejecting `//`, `/\`, `%2f%2f`, external origins, outside base path).
   - 10-minute TTL autopurge OIDC session store.
-- [ ] Implement rate limiters (auth failure bucket with rotating header protection & `RATE_LIMIT_AUTH_MAX=0` toggle; per-user password-change bucket; never consuming slots on success).
-- [ ] Implement Axum extractors (`AuthUser`, `AdminUser`, `RootUser`) and CORS / 10 MB JSON body limit middleware.
+- [x] Implement rate limiters (auth failure bucket with rotating header protection & `RATE_LIMIT_AUTH_MAX=0` toggle; per-user password-change bucket; never consuming slots on success).
+- [x] Implement Axum extractors (`AuthUser`, `AdminUser`, `RootUser`) and CORS / 10 MB JSON body limit middleware.
 
 ### 1.4 Core Read & CRUD APIs (`rustyshelf-db` + `rustyshelf-server`)
 - [ ] Public/Bootstrap endpoints: `GET /status`, `GET /ping`, `GET /healthcheck`, `POST /init`, `POST /login`, `POST /logout`, `POST /auth/refresh`, `GET /auth/openid*`.
