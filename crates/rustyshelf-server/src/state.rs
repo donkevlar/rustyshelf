@@ -17,7 +17,6 @@ pub struct AppState {
     pub tokens: TokenManager,
     pub auth_limiter: FailureRateLimiter,
     pub password_limiter: FailureRateLimiter,
-    #[allow(dead_code)]
     pub oidc_sessions: OidcSessionStore,
     pub playback_sessions: PlaybackSessionManager,
     pub hls: HlsStreamManager,

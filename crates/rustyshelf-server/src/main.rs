@@ -1,5 +1,9 @@
+mod metadata_search;
+mod oidc;
 mod routes;
+mod shares;
 mod state;
+mod upload;
 
 use clap::{Parser, Subcommand};
 use rustyshelf_core::Config;
@@ -698,5 +702,277 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bak_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn handles_multipart_upload_public_shares_oidc_and_custom_providers() {
+        let (app, db, dir) = test_app().await;
+        let root_pash = rustyshelf_auth::hash_password("pass").unwrap();
+        let root = db
+            .create_user("root", None, &root_pash, "root")
+            .await
+            .unwrap();
+        let jwt_secret = db.get_or_init_jwt_secret().await.unwrap();
+        let tm = rustyshelf_auth::TokenManager::new(&jwt_secret);
+        let tok = tm.generate_access_token(&root.id, &root.username).unwrap();
+
+        // 1. Multipart upload into a real library folder
+        let books_dir = dir.path().join("audiobooks");
+        std::fs::create_dir_all(&books_dir).unwrap();
+        let lib = db.create_library("Books", "book", "audible").await.unwrap();
+        let folder_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO libraryFolders (id, path, libraryId) VALUES (?, ?, ?)")
+            .bind(&folder_id)
+            .bind(books_dir.to_string_lossy().to_string())
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        let boundary = "----RustyShelfTestBoundary";
+        let multipart_body = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"library\"\r\n\r\n{lib_id}\r\n\
+             --{b}\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n{folder_id}\r\n\
+             --{b}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nFoundation\r\n\
+             --{b}\r\nContent-Disposition: form-data; name=\"author\"\r\n\r\nIsaac Asimov\r\n\
+             --{b}\r\nContent-Disposition: form-data; name=\"0\"; filename=\"part1.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\nFAKE_MP3_PAYLOAD_123456\r\n\
+             --{b}--\r\n",
+            b = boundary,
+            lib_id = lib.id,
+            folder_id = folder_id
+        );
+        let upload_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/upload")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(multipart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_res.status(), StatusCode::OK);
+        let upload_json = body_json(upload_res).await;
+        assert_eq!(upload_json["success"], true);
+        assert!(books_dir
+            .join("Isaac Asimov")
+            .join("Foundation")
+            .join("part1.mp3")
+            .exists());
+
+        // 2. Public share with password + HTTP 206 track stream + download gating
+        let audio_file = books_dir
+            .join("Isaac Asimov")
+            .join("Foundation")
+            .join("part1.mp3");
+        let book_id = uuid::Uuid::new_v4().to_string();
+        let item_id = uuid::Uuid::new_v4().to_string();
+        let audio_files = json!([{
+            "index": 1,
+            "duration": 60.0,
+            "exclude": false,
+            "metadata": {
+                "filename": "part1.mp3",
+                "path": audio_file.to_string_lossy()
+            }
+        }]);
+        sqlx::query("INSERT INTO books (id, title, duration, explicit, tags, genres, narrators, audioFiles) VALUES (?, 'Foundation', 60.0, 0, '[]', '[]', '[]', ?)")
+            .bind(&book_id)
+            .bind(audio_files.to_string())
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO libraryItems (id, mediaId, mediaType, libraryId, title, extraData) VALUES (?, ?, 'book', ?, 'Foundation', '{}')")
+            .bind(&item_id)
+            .bind(&book_id)
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        let open_share_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/share/open")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "mediaItemId": book_id,
+                            "slug": "foundation-preview",
+                            "password": "seldon",
+                            "isDownloadable": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_share_res.status(), StatusCode::OK);
+        let share_created = body_json(open_share_res).await;
+        let share_id = share_created["id"].as_str().unwrap().to_string();
+
+        // Wrong/missing password -> 401
+        let unauth_share = app
+            .clone()
+            .oneshot(
+                Request::get("/public/share/foundation-preview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_share.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct password -> 200
+        let ok_share = app
+            .clone()
+            .oneshot(
+                Request::get("/public/share/foundation-preview")
+                    .header("x-share-password", "seldon")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_share.status(), StatusCode::OK);
+
+        // Range stream on shared track -> 206
+        let track_res = app
+            .clone()
+            .oneshot(
+                Request::get("/public/share/foundation-preview/track/1?password=seldon")
+                    .header("range", "bytes=0-7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(track_res.status(), StatusCode::PARTIAL_CONTENT);
+
+        // Download disabled -> 403
+        let dl_res = app
+            .clone()
+            .oneshot(
+                Request::get("/public/share/foundation-preview/download?password=seldon")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_res.status(), StatusCode::FORBIDDEN);
+
+        // Delete share -> 200
+        let del_share = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/share/{share_id}"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_share.status(), StatusCode::OK);
+
+        // 3. OIDC open-redirect protection + PKCE authorize redirect
+        let oidc_settings = json!({
+            "authActiveAuthMethods": ["local", "openid"],
+            "authOpenIDAuthorizationURL": "https://idp.example.com/authorize",
+            "authOpenIDTokenURL": "https://idp.example.com/token",
+            "authOpenIDClientID": "rustyshelf-client",
+            "authOpenIDMobileRedirectURIs": ["audiobookshelf://oauth"]
+        });
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('server-settings', ?)")
+            .bind(oidc_settings.to_string())
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        // Cross-origin callback rejected (400)
+        let bad_oidc = app
+            .clone()
+            .oneshot(
+                Request::get("/auth/openid?callback=https://evil.attacker.com/steal")
+                    .header("host", "books.local")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_oidc.status(), StatusCode::BAD_REQUEST);
+
+        // Same-origin callback accepted -> 307 redirect to IdP with PKCE S256
+        let good_oidc = app
+            .clone()
+            .oneshot(
+                Request::get("/auth/openid?callback=/library")
+                    .header("host", "books.local")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_oidc.status(), StatusCode::TEMPORARY_REDIRECT);
+        let loc = good_oidc
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with("https://idp.example.com/authorize?"));
+        assert!(loc.contains("code_challenge_method=S256"));
+
+        // Invalid OIDC callback state rejected (400)
+        let bad_cb = app
+            .clone()
+            .oneshot(
+                Request::get("/auth/openid/callback?code=abc&state=bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_cb.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Custom Metadata Provider CRUD
+        let create_prov = app
+            .clone()
+            .oneshot(
+                Request::post("/api/custom-metadata-providers")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "My Book Meta",
+                            "url": "https://meta.example.com"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_prov.status(), StatusCode::OK);
+        let prov_json = body_json(create_prov).await;
+        let prov_id = prov_json["provider"]["id"].as_str().unwrap().to_string();
+        assert_eq!(prov_json["provider"]["slug"], "custom-my-book-meta");
+
+        let del_prov = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/custom-metadata-providers/{prov_id}"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_prov.status(), StatusCode::OK);
     }
 }

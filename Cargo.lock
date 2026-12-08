@@ -2336,8 +2336,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
+ "rand 0.8.8",
+ "reqwest",
  "rustyshelf-auth",
  "rustyshelf-core",
  "rustyshelf-db",
@@ -2348,6 +2351,7 @@ dependencies = [
  "rustyshelf-scanner",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
@@ -2355,6 +2359,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "walkdir",
 ]

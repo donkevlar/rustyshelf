@@ -97,7 +97,43 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/session/{id}/close", post(close_playback_session))
         .route("/session/{id}/track/{index}", get(stream_session_track))
         .route("/authors/{id}", get(get_author).patch(update_author))
-        .route("/backups", get(get_backups).post(run_backup));
+        .route("/backups", get(get_backups).post(run_backup))
+        .route(
+            "/upload",
+            post(crate::upload::handle_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/share/all", get(crate::shares::list_shares))
+        .route("/share/open", post(crate::shares::open_share))
+        .route("/share/{id}", delete(crate::shares::close_share))
+        .route(
+            "/search/books",
+            get(crate::metadata_search::search_books_endpoint),
+        )
+        .route(
+            "/search/covers",
+            get(crate::metadata_search::search_covers_endpoint),
+        )
+        .route(
+            "/search/authors",
+            get(crate::metadata_search::search_authors_endpoint),
+        )
+        .route(
+            "/search/podcasts",
+            get(crate::metadata_search::search_podcasts_endpoint),
+        )
+        .route(
+            "/items/{id}/match",
+            post(crate::metadata_search::match_item_endpoint),
+        )
+        .route(
+            "/custom-metadata-providers",
+            get(crate::metadata_search::list_custom_providers)
+                .post(crate::metadata_search::create_custom_provider),
+        )
+        .route(
+            "/custom-metadata-providers/{id}",
+            delete(crate::metadata_search::delete_custom_provider),
+        );
 
     let mut app = Router::new()
         .route("/ping", get(ping))
@@ -107,6 +143,25 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/auth/refresh", post(refresh_token))
+        .route("/auth/openid", get(crate::oidc::oidc_authorize))
+        .route("/auth/openid/callback", get(crate::oidc::oidc_callback))
+        .route(
+            "/auth/openid/mobile-redirect",
+            get(crate::oidc::oidc_mobile_redirect),
+        )
+        .route("/public/share/{slug}", get(crate::shares::get_public_share))
+        .route(
+            "/public/share/{slug}/track/{index}",
+            get(crate::shares::stream_public_share_track),
+        )
+        .route(
+            "/public/share/{slug}/cover",
+            get(crate::shares::get_public_share_cover),
+        )
+        .route(
+            "/public/share/{slug}/download",
+            get(crate::shares::download_public_share),
+        )
         .route("/hls/{stream_id}/{filename}", get(serve_hls_file))
         .route("/public/branding/icon", get(serve_branding_icon))
         .nest("/api", api_router)
@@ -144,6 +199,11 @@ async fn healthcheck() -> StatusCode {
 async fn server_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let user_count = state.db.count_users().await?;
     let branding = state.db.get_branding().await?;
+    let oidc_cfg = crate::oidc::load_oidc_settings(&state).await;
+    let mut auth_methods = vec!["local"];
+    if oidc_cfg.enabled {
+        auth_methods.push("openid");
+    }
     Ok(Json(json!({
         "app": "rustyshelf",
         "serverVersion": SERVER_VERSION,
@@ -152,7 +212,11 @@ async fn server_status(State(state): State<AppState>) -> Result<Json<Value>, Api
         "language": "en-us",
         "ConfigPath": state.config.config_path.display().to_string(),
         "MetadataPath": state.config.metadata_path.display().to_string(),
-        "authMethods": ["local"],
+        "authMethods": auth_methods,
+        "authFormData": {
+            "authOpenIDButtonText": oidc_cfg.button_text,
+            "authOpenIDAutoLaunch": oidc_cfg.auto_launch,
+        },
         "branding": branding
     })))
 }
