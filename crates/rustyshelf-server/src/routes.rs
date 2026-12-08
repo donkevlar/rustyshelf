@@ -180,7 +180,27 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
             post(crate::audio_tools::start_embed_metadata),
         )
         .route("/tools/tasks", get(crate::audio_tools::list_tasks))
-        .route("/tasks", get(crate::audio_tools::list_tasks));
+        .route("/tasks", get(crate::audio_tools::list_tasks))
+        .route("/podcasts", post(crate::podcasts::create_podcast_endpoint))
+        .route(
+            "/podcasts/feed",
+            post(crate::podcasts::fetch_podcast_feed_endpoint),
+        )
+        .route(
+            "/podcasts/{id}/checknew",
+            get(crate::podcasts::check_new_episodes_endpoint),
+        )
+        .route(
+            "/podcasts/{id}/download-episodes",
+            post(crate::podcasts::download_podcast_episodes_endpoint),
+        )
+        .route(
+            "/podcasts/{id}/episode/{episode_id}",
+            delete(crate::podcasts::delete_podcast_episode_endpoint),
+        )
+        .route("/feeds", get(crate::feeds::list_feeds))
+        .route("/feeds/item/{id}/open", post(crate::feeds::open_item_feed))
+        .route("/feeds/{id}/close", post(crate::feeds::close_feed));
 
     let mut app = Router::new()
         .route("/ping", get(ping))
@@ -209,6 +229,12 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
             "/public/share/{slug}/download",
             get(crate::shares::download_public_share),
         )
+        .route("/feed/{slug}", get(crate::feeds::get_public_rss_feed))
+        .route(
+            "/feed/{slug}/item/{episode_id}/{filename}",
+            get(crate::feeds::stream_feed_episode),
+        )
+        .route("/feed/{slug}/cover", get(crate::feeds::get_feed_cover))
         .route("/hls/{stream_id}/{filename}", get(serve_hls_file))
         .route("/public/branding/icon", get(serve_branding_icon))
         .nest("/api", api_router)

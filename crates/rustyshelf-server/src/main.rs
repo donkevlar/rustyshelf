@@ -1,7 +1,9 @@
 mod audio_tools;
+mod feeds;
 mod metadata_search;
 mod notifications;
 mod oidc;
+mod podcasts;
 mod routes;
 mod scheduler;
 mod shares;
@@ -1069,5 +1071,58 @@ mod tests {
         assert_eq!(tasks_res.status(), StatusCode::OK);
         let tasks_json = body_json(tasks_res).await;
         assert!(tasks_json["tasks"].is_array());
+
+        // 7. Open RSS Feed -> Public RSS XML -> Close Feed
+        let open_feed = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/feeds/item/{item_id}/open"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "serverAddress": "https://books.example.com",
+                            "slug": "foundation-rss",
+                            "metadataDetails": { "preventIndexing": true }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_feed.status(), StatusCode::OK);
+        let feed_json = body_json(open_feed).await;
+        let feed_id = feed_json["feed"]["id"].as_str().unwrap().to_string();
+
+        let rss_res = app
+            .clone()
+            .oneshot(
+                Request::get("/feed/foundation-rss")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rss_res.status(), StatusCode::OK);
+        let rss_bytes = axum::body::to_bytes(rss_res.into_body(), 65536)
+            .await
+            .unwrap();
+        let rss_xml = String::from_utf8(rss_bytes.to_vec()).unwrap();
+        assert!(rss_xml.contains("<rss version=\"2.0\""));
+        assert!(rss_xml.contains("<itunes:block>yes</itunes:block>"));
+        assert!(rss_xml.contains("Foundation - Part 1"));
+
+        let close_feed = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/feeds/{feed_id}/close"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(close_feed.status(), StatusCode::OK);
     }
 }

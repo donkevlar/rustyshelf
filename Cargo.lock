@@ -2452,6 +2452,7 @@ dependencies = [
  "cron",
  "rand 0.8.8",
  "reqwest",
+ "roxmltree",
  "rustyshelf-auth",
  "rustyshelf-core",
  "rustyshelf-db",
