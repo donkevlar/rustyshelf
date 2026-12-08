@@ -2607,6 +2607,16 @@ async fn update_library(
         .find_library_by_id(&id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+
+    if updated
+        .settings
+        .get("audiobooksOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let _ = rustyshelf_scanner::remove_non_audiobook_items(&state.db, &id).await;
+    }
+
     let val = serde_json::to_value(&updated).unwrap_or_else(|_| json!({}));
     state.socket.emitter("library_updated", &val);
     Ok(Json(val))

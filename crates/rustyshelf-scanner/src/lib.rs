@@ -6,8 +6,8 @@ pub mod watcher;
 
 pub use backup::{create_backup, list_backups, BackupInfo};
 pub use book_scanner::{
-    scan_book_library_folder, scan_book_library_folder_with_progress, BookScanOptions,
-    FolderScanStats, ScanProgressUpdate,
+    remove_non_audiobook_items, scan_book_library_folder, scan_book_library_folder_with_progress,
+    BookScanOptions, FolderScanStats, ScanProgressUpdate,
 };
 pub use epub3_scanner::{scan_epub3_folders, Epub3ScanStats};
 pub use path_safety::{is_same_or_sub_path, validate_upload_target, UploadTargetCheck};

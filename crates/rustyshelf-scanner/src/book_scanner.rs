@@ -42,6 +42,97 @@ fn is_disc_subfolder(dir_name: &str) -> bool {
     false
 }
 
+/// Remove ebook-only items (0 audio files) and standalone EPUB3 items from SQLite when
+/// `library.settings.audiobooksOnly` is enabled. Disk files are NEVER deleted.
+pub async fn remove_non_audiobook_items(db: &Database, library_id: &str) -> AppResult<usize> {
+    let rows = sqlx::query(
+        r#"SELECT li.id AS itemId, li.mediaId AS bookId, li.extraData, b.audioFiles
+           FROM libraryItems li
+           LEFT JOIN books b ON b.id = li.mediaId
+           WHERE li.libraryId = ? AND li.mediaType = 'book'"#,
+    )
+    .bind(library_id)
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let mut to_remove: Vec<(String, String)> = Vec::new();
+    for r in rows {
+        let item_id: String = r.try_get("itemId").unwrap_or_default();
+        let book_id: String = r.try_get("bookId").unwrap_or_default();
+        let extra_raw: Option<String> = r.try_get("extraData").ok().flatten();
+        let audio_raw: Option<String> = r.try_get("audioFiles").ok().flatten();
+
+        let is_standalone_epub3 = extra_raw
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("isEpub3Standalone").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        let audio_count = audio_raw
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_array().map(|a| a.len()))
+            .unwrap_or(0);
+
+        if is_standalone_epub3 || audio_count == 0 {
+            to_remove.push((item_id, book_id));
+        }
+    }
+
+    if to_remove.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = db
+        .write_pool()
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    for (item_id, book_id) in &to_remove {
+        let _ = sqlx::query("DELETE FROM libraryItems WHERE id = ?")
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await;
+        if !book_id.is_empty() {
+            let _ = sqlx::query("DELETE FROM bookAuthors WHERE bookId = ?")
+                .bind(book_id)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query("DELETE FROM bookSeries WHERE bookId = ?")
+                .bind(book_id)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query("DELETE FROM books WHERE id = ?")
+                .bind(book_id)
+                .execute(&mut *tx)
+                .await;
+        }
+    }
+
+    let _ = sqlx::query(
+        "DELETE FROM authors WHERE libraryId = ? AND id NOT IN (SELECT DISTINCT authorId FROM bookAuthors)",
+    )
+    .bind(library_id)
+    .execute(&mut *tx)
+    .await;
+    let _ = sqlx::query(
+        "DELETE FROM series WHERE libraryId = ? AND id NOT IN (SELECT DISTINCT seriesId FROM bookSeries)",
+    )
+    .bind(library_id)
+    .execute(&mut *tx)
+    .await;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    info!(
+        library_id = %library_id,
+        removed = to_remove.len(),
+        "Removed non-audiobook items for audiobooksOnly library"
+    );
+    Ok(to_remove.len())
+}
+
 /// Remove duplicate `libraryItems` rows sharing the same `(libraryId, path)` (keeping the best
 /// row with a cover / most recent update) plus orphaned `books`, `bookAuthors`, `bookSeries`,
 /// `authors`, and `series`.
@@ -376,15 +467,26 @@ where
     let lock = library_scan_lock(library_id);
     let _scan_guard = lock.lock().await;
 
+    // Check library `audiobooksOnly` setting from SQLite so every scan path honors it
+    let audiobooks_only = db
+        .find_library_by_id(library_id)
+        .await?
+        .and_then(|lib| lib.settings.get("audiobooksOnly").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+
     info!(
         library_id = %library_id,
         folder = %folder_path.display(),
         force = opts.force,
+        audiobooks_only,
         "Starting book folder scan"
     );
 
-    // First clean up any pre-existing duplicate (libraryId, path) rows in this library
-    let removed_dupes = deduplicate_library_items(db, library_id).await?;
+    // First clean up any pre-existing duplicate (libraryId, path) rows (and non-audiobooks if audiobooksOnly)
+    let mut removed_dupes = deduplicate_library_items(db, library_id).await?;
+    if audiobooks_only {
+        removed_dupes += remove_non_audiobook_items(db, library_id).await?;
+    }
 
     // 1. Discover books: files directly in `folder_path` are individual single-file books;
     //    files in subdirectories are grouped by their containing book directory (merging CD/Disc subfolders).
@@ -410,7 +512,7 @@ where
                     audio_files: vec![path.to_path_buf()],
                     ..Default::default()
                 });
-            } else if is_ebook_file(path) {
+            } else if !audiobooks_only && is_ebook_file(path) {
                 single_files.push(DiscoveredBook {
                     item_path: path.to_path_buf(),
                     is_file: true,
@@ -466,10 +568,16 @@ where
         }
     }
 
-    // Keep only directories that actually contain at least one audio or ebook file
+    // Keep only directories with valid media (when audiobooksOnly=true, require at least one audio file)
     let mut books: Vec<DiscoveredBook> = dir_groups
         .into_values()
-        .filter(|b| !b.audio_files.is_empty() || !b.ebook_files.is_empty())
+        .filter(|b| {
+            if audiobooks_only {
+                !b.audio_files.is_empty()
+            } else {
+                !b.audio_files.is_empty() || !b.ebook_files.is_empty()
+            }
+        })
         .collect();
     books.extend(single_files);
 
@@ -727,20 +835,33 @@ where
             }));
         }
 
-        // Detect ebook file (first ebook in folder/file)
+        // Detect ebook file (first ebook in folder/file; skipped when library is audiobooksOnly)
         let mut ebook_file_json: Option<Value> = None;
-        for (idx, ep) in discovered.ebook_files.iter().enumerate() {
-            let size = std::fs::metadata(ep).map(|m| m.len() as i64).unwrap_or(0);
-            total_size += size;
-            let filename = ep
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("book.epub")
-                .to_string();
-            let ext_no_dot = ext_lower(ep).unwrap_or_else(|| "epub".into());
-            let posix = to_posix_string(ep);
-            if ebook_file_json.is_none() {
-                ebook_file_json = Some(json!({
+        if !audiobooks_only {
+            for (idx, ep) in discovered.ebook_files.iter().enumerate() {
+                let size = std::fs::metadata(ep).map(|m| m.len() as i64).unwrap_or(0);
+                total_size += size;
+                let filename = ep
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("book.epub")
+                    .to_string();
+                let ext_no_dot = ext_lower(ep).unwrap_or_else(|| "epub".into());
+                let posix = to_posix_string(ep);
+                if ebook_file_json.is_none() {
+                    ebook_file_json = Some(json!({
+                        "ino": format!("{item_id}-e{idx}"),
+                        "metadata": {
+                            "filename": filename,
+                            "ext": format!(".{ext_no_dot}"),
+                            "path": posix,
+                            "relPath": filename,
+                            "size": size
+                        },
+                        "ebookFormat": ext_no_dot
+                    }));
+                }
+                library_files_json.push(json!({
                     "ino": format!("{item_id}-e{idx}"),
                     "metadata": {
                         "filename": filename,
@@ -749,20 +870,9 @@ where
                         "relPath": filename,
                         "size": size
                     },
-                    "ebookFormat": ext_no_dot
+                    "fileType": "ebook"
                 }));
             }
-            library_files_json.push(json!({
-                "ino": format!("{item_id}-e{idx}"),
-                "metadata": {
-                    "filename": filename,
-                    "ext": format!(".{ext_no_dot}"),
-                    "path": posix,
-                    "relPath": filename,
-                    "size": size
-                },
-                "fileType": "ebook"
-            }));
         }
 
         // Detect cover image: folder image first, then embedded audio artwork extracted to metadata cache
@@ -1352,5 +1462,74 @@ mod tests {
             tracks_len, 2,
             "Expected both CD1 & CD2 tracks on merged book"
         );
+    }
+
+    #[tokio::test]
+    async fn respects_audiobooks_only_and_cleans_up_ebook_only_items() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite"), &SqliteConfig::default())
+            .await
+            .unwrap();
+        let lib = db
+            .create_library("Audiobooks", "book", "audible")
+            .await
+            .unwrap();
+        db.update_library_settings(&lib.id, None, Some(&json!({ "audiobooksOnly": true })))
+            .await
+            .unwrap();
+
+        let lib_root = dir.path().join("audiobooks");
+        let folder_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO libraryFolders (id, path, libraryId) VALUES (?, ?, ?)")
+            .bind(&folder_id)
+            .bind(to_posix_string(&lib_root))
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        let ab_dir = lib_root.join("Zogarth").join("Primal Hunter");
+        std::fs::create_dir_all(&ab_dir).unwrap();
+        std::fs::write(ab_dir.join("book.m4b"), b"audio").unwrap();
+        std::fs::write(ab_dir.join("companion.pdf"), b"%PDF-1.4").unwrap();
+
+        let pdf_dir = lib_root.join("Shirtaloon").join("HWFWM 10");
+        std::fs::create_dir_all(&pdf_dir).unwrap();
+        let pdf_file = pdf_dir.join("book.pdf");
+        std::fs::write(&pdf_file, b"%PDF-1.4").unwrap();
+        let root_epub = lib_root.join("standalone.epub");
+        std::fs::write(&root_epub, b"PK").unwrap();
+
+        let opts = BookScanOptions {
+            metadata_path: dir.path().join("metadata"),
+            force: false,
+        };
+        let stats = scan_book_library_folder_with_progress(
+            &db,
+            &lib.id,
+            &folder_id,
+            &lib_root,
+            &opts,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.added, 1, "Only the audiobook should be added");
+        assert_eq!(stats.total_found, 1);
+
+        let ebook_col: Option<String> = sqlx::query_scalar(
+            "SELECT b.ebookFile FROM libraryItems li JOIN books b ON b.id = li.mediaId WHERE li.libraryId = ?",
+        )
+        .bind(&lib.id)
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+        assert!(
+            ebook_col.is_none(),
+            "Companion PDF must be skipped when audiobooksOnly=true"
+        );
+        assert!(pdf_file.exists());
+        assert!(root_epub.exists());
     }
 }
