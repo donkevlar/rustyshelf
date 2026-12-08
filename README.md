@@ -45,12 +45,21 @@
 
 - **Cold startup:** ~9 ms (SQLite init + HTTP/Socket.IO listener ready)
 - **Dual SQLite pool:** Concurrent WAL read pool + serialized writer pool with tuned PRAGMAs (`WAL`, 64 MB page cache, 256 MB mmap, 10s busy timeout) and all 24 non-breaking `idx_absplus_*` indexes.
-- **Synthetic 2,000-book benchmark (`rustyshelf benchmark --books 2000`, debug build):**
-  - Live Library Search: **0.61 ms**
-  - Custom Filtered Home Shelf: **8.48 ms**
-  - Authors Page: **8.95 ms**
-  - Narrators Page: **9.20 ms**
-  - FilterData (cold): **21.29 ms**
+
+### 8,000-Book Benchmark Comparison
+
+Comparison against the 8,000-book SQLite benchmarks from [Audiobookshelf Plus](https://github.com/donkevlar/audiobookshelf-plus) (`rustyshelf benchmark --books 8000`, release build):
+
+| Action | Upstream ABS (Node) | Audiobookshelf Plus (Node) | RustyShelf (Rust) | vs. Upstream | vs. Plus |
+|---|---:|---:|---:|---:|---:|
+| **Live Library Search** | 458.3 ms | 79.8 ms | **0.39 ms** | **1,175x faster** | **204x faster** |
+| **Filter Menu Data (Cold Load)** | 566.5 ms | 81.0 ms | **27.54 ms** | **20.6x faster** | **2.9x faster** |
+| **Custom Filtered Home Shelf** | 157.2 ms | 39.7 ms | **14.27 ms** | **11.0x faster** | **2.8x faster** |
+| **Narrators Page** | 202.8 ms | 23.0 ms | **21.53 ms** | **9.4x faster** | **1.1x faster** |
+| **Authors Page (with Book Counts)** | 347.8 ms | **3.0 ms** | 12.87 ms | **27.0x faster** | 0.23x |
+
+> [!NOTE]
+> RustyShelf numbers were measured via `rustyshelf benchmark --books 8000` (synthetic 8,000-book library seeded in 378.5 ms); Upstream ABS and Audiobookshelf Plus numbers are from the [Audiobookshelf Plus 8,000-book benchmark table](https://github.com/donkevlar/audiobookshelf-plus#-database-performance-benchmarks).
 
 ---
 
