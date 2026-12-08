@@ -12,6 +12,9 @@ path = "src/main.rs"
 rustyshelf-core = { path = "../rustyshelf-core" }
 rustyshelf-db = { path = "../rustyshelf-db" }
 rustyshelf-auth = { path = "../rustyshelf-auth" }
+rustyshelf-media = { path = "../rustyshelf-media" }
+rustyshelf-realtime = { path = "../rustyshelf-realtime" }
+rustyshelf-scanner = { path = "../rustyshelf-scanner" }
 tokio.workspace = true
 axum.workspace = true
 tower.workspace = true

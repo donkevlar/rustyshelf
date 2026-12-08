@@ -62,8 +62,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Serve => {
             let db_path = config.db_path();
             let db = Database::open(&db_path, &config.sqlite).await?;
-            let state = state::AppState::new(config.clone(), db.clone()).await?;
-            let app = routes::build_router(state);
+            let (state, socket_layer) = state::AppState::new(config.clone(), db.clone()).await?;
+            let app = routes::build_router(state, socket_layer);
 
             let addr = format!("{}:{}", config.host, config.port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -108,12 +108,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let cfg = Config {
             config_path: dir.path().to_path_buf(),
+            metadata_path: dir.path().join("metadata"),
             rate_limit_auth_max: 3,
             ..Default::default()
         };
         let db = Database::open(&cfg.db_path(), &cfg.sqlite).await.unwrap();
-        let st = state::AppState::new(cfg, db.clone()).await.unwrap();
-        (routes::build_router(st), db, dir)
+        let (st, socket_layer) = state::AppState::new(cfg, db.clone()).await.unwrap();
+        (routes::build_router(st, socket_layer), db, dir)
     }
 
     async fn body_json(resp: axum::response::Response) -> Value {
@@ -406,5 +407,122 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "Failed on {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn streams_direct_play_range_syncs_progress_and_creates_backup() {
+        let (app, db, dir) = test_app().await;
+        let root_pash = rustyshelf_auth::hash_password("pass").unwrap();
+        let root = db
+            .create_user("root", None, &root_pash, "root")
+            .await
+            .unwrap();
+        let jwt_secret = db.get_or_init_jwt_secret().await.unwrap();
+        let tm = rustyshelf_auth::TokenManager::new(&jwt_secret);
+        let tok = tm.generate_access_token(&root.id, &root.username).unwrap();
+
+        // Write a mock audio track file on disk
+        let audio_file = dir.path().join("chapter1.mp3");
+        std::fs::write(&audio_file, b"AUDIO_BYTES_0123456789").unwrap();
+
+        let lib = db.create_library("Books", "book", "audible").await.unwrap();
+        let book_id = uuid::Uuid::new_v4().to_string();
+        let item_id = uuid::Uuid::new_v4().to_string();
+        let audio_files = json!([{
+            "index": 1,
+            "duration": 120.0,
+            "exclude": false,
+            "metadata": {
+                "filename": "chapter1.mp3",
+                "path": audio_file.to_string_lossy()
+            }
+        }]);
+        sqlx::query("INSERT INTO books (id, title, duration, explicit, tags, genres, narrators, audioFiles) VALUES (?, 'Stream Book', 120.0, 0, '[]', '[]', '[]', ?)")
+            .bind(&book_id)
+            .bind(audio_files.to_string())
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO libraryItems (id, mediaId, mediaType, libraryId, title, extraData) VALUES (?, ?, 'book', ?, 'Stream Book', '{}')")
+            .bind(&item_id)
+            .bind(&book_id)
+            .bind(&lib.id)
+            .execute(db.write_pool())
+            .await
+            .unwrap();
+
+        // 1. Open playback session
+        let play_res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/items/{item_id}/play"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(play_res.status(), StatusCode::OK);
+        let sess = body_json(play_res).await;
+        let sid = sess["id"].as_str().unwrap();
+        let track_url = sess["audioTracks"][0]["contentUrl"].as_str().unwrap();
+
+        // 2. Zero-DB HTTP 206 Range stream
+        let range_res = app
+            .clone()
+            .oneshot(
+                Request::get(track_url)
+                    .header("range", "bytes=6-10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+        let bytes = axum::body::to_bytes(range_res.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"BYTES");
+
+        // 3. Sync & close session
+        let sync_res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/session/{sid}/sync"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "currentTime": 45.0, "timeListened": 15.0 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_res.status(), StatusCode::OK);
+
+        let close_res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/session/{sid}/close"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(close_res.status(), StatusCode::OK);
+
+        // 4. Create & list backup
+        let bak_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/backups")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bak_res.status(), StatusCode::OK);
     }
 }

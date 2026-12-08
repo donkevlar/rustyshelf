@@ -6,6 +6,8 @@ use rustyshelf_auth::{FailureRateLimiter, OidcSessionStore, TokenManager};
 use rustyshelf_core::models::User;
 use rustyshelf_core::{AppError, Config};
 use rustyshelf_db::Database;
+use rustyshelf_media::{HlsStreamManager, PlaybackSessionManager};
+use rustyshelf_realtime::{SocketAuthority, SocketIoLayer};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -17,23 +19,35 @@ pub struct AppState {
     pub password_limiter: FailureRateLimiter,
     #[allow(dead_code)]
     pub oidc_sessions: OidcSessionStore,
+    pub playback_sessions: PlaybackSessionManager,
+    pub hls: HlsStreamManager,
+    pub socket: SocketAuthority,
 }
 
 impl AppState {
-    pub async fn new(config: Config, db: Database) -> Result<Self, AppError> {
+    pub async fn new(config: Config, db: Database) -> Result<(Self, SocketIoLayer), AppError> {
         let jwt_secret = db.get_or_init_jwt_secret().await?;
+        let tokens = TokenManager::new(&jwt_secret);
         let auth_limiter =
             FailureRateLimiter::new(config.rate_limit_auth_max, Duration::from_secs(600));
         let password_limiter = FailureRateLimiter::new(10, Duration::from_secs(900));
+        let streams_root = config.metadata_path.join("streams");
+        let (socket_layer, socket) = SocketAuthority::build(db.clone(), tokens.clone());
 
-        Ok(Self {
-            config,
-            db,
-            tokens: TokenManager::new(&jwt_secret),
-            auth_limiter,
-            password_limiter,
-            oidc_sessions: OidcSessionStore::default(),
-        })
+        Ok((
+            Self {
+                config,
+                db,
+                tokens,
+                auth_limiter,
+                password_limiter,
+                oidc_sessions: OidcSessionStore::default(),
+                playback_sessions: PlaybackSessionManager::new(),
+                hls: HlsStreamManager::new(streams_root),
+                socket,
+            },
+            socket_layer,
+        ))
     }
 }
 

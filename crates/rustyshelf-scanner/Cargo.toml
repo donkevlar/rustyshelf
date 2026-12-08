@@ -1,0 +1,23 @@
+[package]
+name = "rustyshelf-scanner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustyshelf-core = { path = "../rustyshelf-core" }
+rustyshelf-db = { path = "../rustyshelf-db" }
+rustyshelf-media = { path = "../rustyshelf-media" }
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+walkdir.workspace = true
+notify.workspace = true
+notify-debouncer-full.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

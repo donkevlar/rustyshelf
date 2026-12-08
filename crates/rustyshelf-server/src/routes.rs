@@ -1,6 +1,7 @@
 use crate::state::{AdminUser, ApiError, AppState, AuthUser};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
@@ -9,12 +10,17 @@ use rustyshelf_auth::{hash_password, verify_password, TokenManager};
 use rustyshelf_core::models::{SERVER_VERSION, UPSTREAM_COMPAT_VERSION};
 use rustyshelf_core::rbac::AccessCheckItem;
 use rustyshelf_core::AppError;
+use rustyshelf_media::range::mime_from_path;
+use rustyshelf_media::{serve_file_range, ActivePlaybackSession, AudioTrackEntry};
+use rustyshelf_realtime::SocketIoLayer;
+use rustyshelf_scanner::{create_backup, list_backups, scan_book_library_folder};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
-pub fn build_router(state: AppState) -> Router {
+pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
     let api_router = Router::new()
         .route("/me", get(get_me))
         .route("/me/password", patch(change_my_password))
@@ -26,6 +32,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/users", get(list_users).post(create_user))
         .route("/libraries", get(list_libraries).post(create_library))
         .route("/libraries/{id}", get(get_library))
+        .route("/libraries/{id}/scan", post(scan_library))
         .route("/libraries/{id}/items", get(get_library_items))
         .route(
             "/libraries/{id}/personalized",
@@ -42,8 +49,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/collections", post(create_collection))
         .route("/playlists", post(create_playlist))
         .route("/items/{id}", get(get_item).delete(delete_item))
+        .route("/items/{id}/play", post(play_item))
         .route("/items/batch/get", post(batch_get_items))
-        .route("/authors/{id}", get(get_author).patch(update_author));
+        .route("/session/{id}/sync", post(sync_playback_session))
+        .route("/session/{id}/close", post(close_playback_session))
+        .route("/session/{id}/track/{index}", get(stream_session_track))
+        .route("/authors/{id}", get(get_author).patch(update_author))
+        .route("/backups", get(get_backups).post(run_backup));
 
     let mut app = Router::new()
         .route("/ping", get(ping))
@@ -53,7 +65,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/auth/refresh", post(refresh_token))
+        .route("/hls/{stream_id}/{filename}", get(serve_hls_file))
         .nest("/api", api_router)
+        .layer(socket_layer)
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024));
 
     if state.config.allow_cors {
@@ -409,6 +423,15 @@ async fn update_my_book_rating(
         .db
         .set_user_book_rating(&user.id, &item_id, normalized)
         .await?;
+
+    let browser_user =
+        serde_json::to_value(updated_user.to_browser_json(vec![])).unwrap_or_else(|_| json!({}));
+    state
+        .socket
+        .client_emitter(&user.id, "user_updated", &browser_user);
+    if let Ok(Some(expanded_item)) = state.db.get_item_expanded_by_id(&item_id).await {
+        state.socket.emitter("item_updated", &expanded_item);
+    }
 
     Ok(Json(json!({
         "libraryItemId": item_id,
@@ -921,4 +944,248 @@ async fn update_author(
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Author not found".to_string())))?;
     Ok(Json(json!({ "author": author, "updated": true })))
+}
+
+// ========================
+// Phase 2: Playback Sessions, Direct Play Range, HLS, Scanner & Backups
+// ========================
+
+async fn play_item(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some((lib_id, explicit, tags)) = state.db.get_library_item_access_info(&id).await? else {
+        return Err(ApiError(AppError::NotFound("Item not found".to_string())));
+    };
+    if !user.can_access_library_item(&AccessCheckItem {
+        library_id: &lib_id,
+        explicit,
+        tags: &tags,
+    }) {
+        return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
+    }
+
+    let item = state
+        .db
+        .get_item_expanded_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Item not found".to_string())))?;
+
+    let mut tracks = Vec::new();
+    let mut offset = 0.0_f64;
+    if let Some(arr) = item["media"]["audioFiles"].as_array() {
+        for (i, af) in arr.iter().enumerate() {
+            if af["exclude"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(path_str) = af["metadata"]["path"].as_str() else {
+                continue;
+            };
+            let path = PathBuf::from(path_str);
+            let dur = af["duration"].as_f64().unwrap_or(0.0);
+            let title = af["metadata"]["filename"]
+                .as_str()
+                .unwrap_or("track")
+                .to_string();
+            tracks.push(AudioTrackEntry {
+                index: i + 1,
+                start_offset: offset,
+                duration: dur,
+                title,
+                content_url: String::new(),
+                mime_type: mime_from_path(&path).to_string(),
+                file_path: path,
+            });
+            offset += dur;
+        }
+    }
+
+    let session = state.playback_sessions.open_session(ActivePlaybackSession {
+        id: String::new(),
+        user_id: user.id.clone(),
+        library_id: lib_id,
+        library_item_id: id.clone(),
+        media_item_id: item["media"]["id"].as_str().unwrap_or_default().to_string(),
+        display_title: item["media"]["metadata"]["title"]
+            .as_str()
+            .unwrap_or("Untitled")
+            .to_string(),
+        display_author: item["media"]["metadata"]["authorName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        duration: item["media"]["duration"].as_f64().unwrap_or(offset),
+        start_time: 0.0,
+        current_time: 0.0,
+        time_listening: 0.0,
+        play_method: 0, // DirectPlay
+        audio_tracks: tracks,
+        updated_at: Utc::now().timestamp_millis(),
+    });
+
+    Ok(Json(session.to_client_json()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionSyncPayload {
+    current_time: f64,
+    time_listened: Option<f64>,
+    duration: Option<f64>,
+}
+
+async fn sync_playback_session(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(session_id): Path<String>,
+    Json(payload): Json<SessionSyncPayload>,
+) -> Result<StatusCode, ApiError> {
+    let Some(sess) = state.playback_sessions.sync_progress(
+        &session_id,
+        &user.id,
+        payload.current_time,
+        payload.time_listened.unwrap_or(0.0),
+    ) else {
+        return Err(ApiError(AppError::NotFound(
+            "Playback session not found".to_string(),
+        )));
+    };
+    let dur = payload.duration.unwrap_or(sess.duration);
+    let is_finished = dur > 0.0 && (dur - sess.current_time) <= 10.0;
+    state
+        .db
+        .upsert_media_progress(
+            &user.id,
+            &sess.media_item_id,
+            dur,
+            sess.current_time,
+            is_finished,
+        )
+        .await?;
+    state.socket.client_emitter(
+        &user.id,
+        "user_item_progress_updated",
+        &json!({
+            "id": sess.media_item_id,
+            "data": {
+                "currentTime": sess.current_time,
+                "duration": dur,
+                "isFinished": is_finished
+            }
+        }),
+    );
+    Ok(StatusCode::OK)
+}
+
+async fn close_playback_session(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(session_id): Path<String>,
+    body: Option<Json<SessionSyncPayload>>,
+) -> Result<StatusCode, ApiError> {
+    if let Some(Json(payload)) = body {
+        let _ = state.playback_sessions.sync_progress(
+            &session_id,
+            &user.id,
+            payload.current_time,
+            payload.time_listened.unwrap_or(0.0),
+        );
+    }
+    if let Some(sess) = state.playback_sessions.close_session(&session_id, &user.id) {
+        let is_finished = sess.duration > 0.0 && (sess.duration - sess.current_time) <= 10.0;
+        let _ = state
+            .db
+            .upsert_media_progress(
+                &user.id,
+                &sess.media_item_id,
+                sess.duration,
+                sess.current_time,
+                is_finished,
+            )
+            .await;
+    }
+    Ok(StatusCode::OK)
+}
+
+/// Zero-DB Direct-Play HTTP 206 Range streaming hot path.
+async fn stream_session_track(
+    State(state): State<AppState>,
+    Path((session_id, index)): Path<(String, usize)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let path = state
+        .playback_sessions
+        .get_track_path(&session_id, index)
+        .ok_or_else(|| ApiError(AppError::NotFound("Track not found".to_string())))?;
+    serve_file_range(&path, &headers).await.map_err(ApiError)
+}
+
+async fn serve_hls_file(
+    State(state): State<AppState>,
+    Path((stream_id, filename)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let path = state
+        .hls
+        .resolve_segment_path(&stream_id, &filename)
+        .ok_or_else(|| ApiError(AppError::NotFound("HLS file not found".to_string())))?;
+    serve_file_range(&path, &headers).await.map_err(ApiError)
+}
+
+async fn scan_library(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let lib = state
+        .db
+        .find_library_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
+
+    let mut total_added = 0usize;
+    let mut total_skipped = 0usize;
+    for folder in &lib.folders {
+        let st = scan_book_library_folder(
+            &state.db,
+            &lib.id,
+            &folder.id,
+            std::path::Path::new(&folder.full_path),
+        )
+        .await?;
+        total_added += st.added;
+        total_skipped += st.skipped;
+    }
+
+    if let Ok(Some(updated_lib)) = state.db.find_library_by_id(&id).await {
+        if let Ok(val) = serde_json::to_value(updated_lib) {
+            state.socket.emitter("library_updated", &val);
+        }
+    }
+
+    Ok(Json(json!({
+        "added": total_added,
+        "skipped": total_skipped
+    })))
+}
+
+async fn get_backups(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+) -> Result<Json<Value>, ApiError> {
+    let backups_dir = state.config.metadata_path.join("backups");
+    let backups = list_backups(&backups_dir)?;
+    Ok(Json(json!({ "backups": backups })))
+}
+
+async fn run_backup(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+) -> Result<Json<Value>, ApiError> {
+    let backups_dir = state.config.metadata_path.join("backups");
+    let created = create_backup(&state.config.db_path(), &backups_dir, 10)?;
+    Ok(Json(
+        serde_json::to_value(created).unwrap_or_else(|_| json!({})),
+    ))
 }

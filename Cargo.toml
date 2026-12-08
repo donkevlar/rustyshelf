@@ -4,6 +4,9 @@ members = [
     "crates/rustyshelf-core",
     "crates/rustyshelf-db",
     "crates/rustyshelf-auth",
+    "crates/rustyshelf-media",
+    "crates/rustyshelf-realtime",
+    "crates/rustyshelf-scanner",
     "crates/rustyshelf-server",
 ]
 
@@ -14,6 +17,7 @@ license = "GPL-3.0-only"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
 axum = { version = "0.8", features = ["macros", "multipart"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace", "limit", "compression-gzip"] }
@@ -36,3 +40,8 @@ dashmap = "6"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 subtle = "2"
+lofty = "0.22"
+socketioxide = "0.19"
+notify = "8"
+notify-debouncer-full = "0.5"
+walkdir = "2"
