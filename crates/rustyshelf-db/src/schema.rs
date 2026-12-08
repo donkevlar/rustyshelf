@@ -403,4 +403,6 @@ pub const PERFORMANCE_INDEXES_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_absplus_playlist_media_items_playlist_order ON playlistMediaItems (playlistId, \"order\")",
     "CREATE INDEX IF NOT EXISTS idx_absplus_playlist_media_items_media_item_id ON playlistMediaItems (mediaItemId)",
     "CREATE INDEX IF NOT EXISTS idx_absplus_feeds_entity_id ON feeds (entityId)",
+    "CREATE INDEX IF NOT EXISTS idx_absplus_book_authors_author_id ON bookAuthors (authorId)",
+    "CREATE INDEX IF NOT EXISTS idx_absplus_book_series_series_id ON bookSeries (seriesId)",
 ];

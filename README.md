@@ -56,7 +56,7 @@ Comparison against the 8,000-book SQLite benchmarks from [Audiobookshelf Plus](h
 | **Filter Menu Data (Cold Load)** | 566.5 ms | 81.0 ms | **27.54 ms** | **20.6x faster** | **2.9x faster** |
 | **Custom Filtered Home Shelf** | 157.2 ms | 39.7 ms | **14.27 ms** | **11.0x faster** | **2.8x faster** |
 | **Narrators Page** | 202.8 ms | 23.0 ms | **21.53 ms** | **9.4x faster** | **1.1x faster** |
-| **Authors Page (with Book Counts)** | 347.8 ms | **3.0 ms** | 12.87 ms | **27.0x faster** | 0.23x |
+| **Authors Page (with Book Counts)** | 347.8 ms | 3.0 ms | **2.55 ms** | **136x faster** | **1.2x faster** |
 
 > [!NOTE]
 > RustyShelf numbers were measured via `rustyshelf benchmark --books 8000` (synthetic 8,000-book library seeded in 378.5 ms); Upstream ABS and Audiobookshelf Plus numbers are from the [Audiobookshelf Plus 8,000-book benchmark table](https://github.com/donkevlar/audiobookshelf-plus#-database-performance-benchmarks).

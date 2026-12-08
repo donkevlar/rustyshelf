@@ -767,13 +767,15 @@ impl Database {
 
         let rows = sqlx::query(
             r#"SELECT a.id, a.asin, a.name, a.lastFirst, a.description, a.imagePath, a.libraryId,
-                      a.createdAt, a.updatedAt, COUNT(ba.bookId) AS numBooks
-               FROM authors a
-               LEFT JOIN bookAuthors ba ON ba.authorId = a.id
-               WHERE a.libraryId = ?
-               GROUP BY a.id
-               ORDER BY a.name COLLATE NOCASE ASC
-               LIMIT ? OFFSET ?"#,
+                      a.createdAt, a.updatedAt,
+                      (SELECT COUNT(*) FROM bookAuthors ba WHERE ba.authorId = a.id) AS numBooks
+               FROM (
+                   SELECT id, asin, name, lastFirst, description, imagePath, libraryId, createdAt, updatedAt
+                   FROM authors
+                   WHERE libraryId = ?
+                   ORDER BY name COLLATE NOCASE ASC
+                   LIMIT ? OFFSET ?
+               ) a"#,
         )
         .bind(library_id)
         .bind(limit)
