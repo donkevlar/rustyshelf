@@ -9,7 +9,7 @@ WORKDIR /web
 RUN git clone --depth 1 --branch "${WEB_UI_REF}" "${WEB_UI_REPO}" /web/repo
 WORKDIR /web/repo/client
 RUN --mount=type=cache,id=npm-cache,target=/root/.npm \
-    npm ci && npm run generate
+    npm ci && ROUTER_BASE_PATH="" npm run generate
 
 ### STAGE 1: Compile RustyShelf server binary with persistent BuildKit Cargo caches ###
 FROM rust:alpine AS builder
