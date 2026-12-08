@@ -6,7 +6,7 @@ use rustyshelf_auth::{FailureRateLimiter, OidcSessionStore, TokenManager};
 use rustyshelf_core::models::User;
 use rustyshelf_core::{AppError, Config};
 use rustyshelf_db::Database;
-use rustyshelf_media::{HlsStreamManager, PlaybackSessionManager};
+use rustyshelf_media::{AudioTaskManager, HlsStreamManager, PlaybackSessionManager};
 use rustyshelf_realtime::{SocketAuthority, SocketIoLayer};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ pub struct AppState {
     pub oidc_sessions: OidcSessionStore,
     pub playback_sessions: PlaybackSessionManager,
     pub hls: HlsStreamManager,
+    pub audio_tasks: AudioTaskManager,
     pub socket: SocketAuthority,
 }
 
@@ -43,6 +44,7 @@ impl AppState {
                 oidc_sessions: OidcSessionStore::default(),
                 playback_sessions: PlaybackSessionManager::new(),
                 hls: HlsStreamManager::new(streams_root),
+                audio_tasks: AudioTaskManager::new(),
                 socket,
             },
             socket_layer,

@@ -1,3 +1,4 @@
+mod audio_tools;
 mod metadata_search;
 mod notifications;
 mod oidc;
@@ -1053,5 +1054,20 @@ mod tests {
         assert_eq!(patch_email.status(), StatusCode::OK);
         let email_json = body_json(patch_email).await;
         assert_eq!(email_json["settings"]["host"], "smtp.example.com");
+
+        // 6. Audio Tools tasks endpoint
+        let tasks_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tasks")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tasks_res.status(), StatusCode::OK);
+        let tasks_json = body_json(tasks_res).await;
+        assert!(tasks_json["tasks"].is_array());
     }
 }

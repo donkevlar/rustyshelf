@@ -169,7 +169,18 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route(
             "/emails/send-ebook-to-device",
             post(crate::notifications::send_ebook_to_device_endpoint),
-        );
+        )
+        .route(
+            "/tools/item/{id}/encode-m4b",
+            post(crate::audio_tools::start_encode_m4b)
+                .delete(crate::audio_tools::cancel_encode_m4b),
+        )
+        .route(
+            "/tools/item/{id}/embed-metadata",
+            post(crate::audio_tools::start_embed_metadata),
+        )
+        .route("/tools/tasks", get(crate::audio_tools::list_tasks))
+        .route("/tasks", get(crate::audio_tools::list_tasks));
 
     let mut app = Router::new()
         .route("/ping", get(ping))
