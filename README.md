@@ -1,3 +1,7 @@
+<div align="center">
+  <img alt="RustyShelf Banner" src="./images/banner.svg" width="600">
+</div>
+
 # RustyShelf
 
 **RustyShelf** is a ground-up Rust re-implementation of **Audiobookshelf Plus** — a self-hosted audiobook, podcast, and EPUB3 Read-Along server — engineered to **feel the same**, **perform the same or better**, **follow the exact same security path**, and **migrate seamlessly from existing `absdatabase.sqlite` databases**.

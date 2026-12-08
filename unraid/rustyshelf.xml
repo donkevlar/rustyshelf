@@ -21,7 +21,7 @@ Features:&#xD;
   <Category>MediaApp:Books MediaServer:Books</Category>
   <WebUI>http://[IP]:[PORT:80]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/donkevlar/Unraid-Docker-Templates/master/rustyshelf.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/donkevlar/audiobookshelf-plus/master/client/static/icon.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/donkevlar/rustyshelf/main/images/icon.svg</Icon>
   <ExtraParams/>
   <PostArgs/>
   <CPUset/>
