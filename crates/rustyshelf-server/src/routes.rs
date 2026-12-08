@@ -133,6 +133,42 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route(
             "/custom-metadata-providers/{id}",
             delete(crate::metadata_search::delete_custom_provider),
+        )
+        .route(
+            "/notifications",
+            get(crate::notifications::get_notifications)
+                .patch(crate::notifications::update_notification_settings)
+                .post(crate::notifications::create_notification),
+        )
+        .route(
+            "/notificationdata",
+            get(crate::notifications::get_notification_data),
+        )
+        .route(
+            "/notifications/{id}",
+            patch(crate::notifications::update_notification_rule)
+                .delete(crate::notifications::delete_notification_rule),
+        )
+        .route(
+            "/notifications/{id}/test",
+            get(crate::notifications::test_notification_rule),
+        )
+        .route(
+            "/emails/settings",
+            get(crate::notifications::get_email_settings)
+                .patch(crate::notifications::update_email_settings),
+        )
+        .route(
+            "/emails/test",
+            post(crate::notifications::test_email_endpoint),
+        )
+        .route(
+            "/emails/ereader-devices",
+            patch(crate::notifications::update_ereader_devices),
+        )
+        .route(
+            "/emails/send-ebook-to-device",
+            post(crate::notifications::send_ebook_to_device_endpoint),
         );
 
     let mut app = Router::new()

@@ -52,3 +52,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 roxmltree = "0.20"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sha2 = "0.10"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+cron = "0.13"

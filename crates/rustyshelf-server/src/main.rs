@@ -1,6 +1,8 @@
 mod metadata_search;
+mod notifications;
 mod oidc;
 mod routes;
+mod scheduler;
 mod shares;
 mod state;
 mod upload;
@@ -122,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
                         })
                     });
 
+            let _cron_handle = scheduler::start_cron_scheduler(state.clone());
             let app = routes::build_router(state, socket_layer);
 
             let addr = format!("{}:{}", config.host, config.port);
@@ -974,5 +977,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_prov.status(), StatusCode::OK);
+
+        // 5. Notifications & Email Settings CRUD
+        let notif_get = app
+            .clone()
+            .oneshot(
+                Request::get("/api/notifications")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_get.status(), StatusCode::OK);
+        let notif_json = body_json(notif_get).await;
+        assert!(!notif_json["data"]["events"].as_array().unwrap().is_empty());
+
+        let create_rule = app
+            .clone()
+            .oneshot(
+                Request::post("/api/notifications")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "eventName": "onBookFinished",
+                            "urls": ["https://discord.com/api/webhooks/123/abc"],
+                            "titleTemplate": "{{username}} finished {{mediaTitle}}",
+                            "bodyTemplate": "Done!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_rule.status(), StatusCode::OK);
+        let rule_id = body_json(create_rule).await["notification"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let del_rule = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/notifications/{rule_id}"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_rule.status(), StatusCode::OK);
+
+        let patch_email = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/emails/settings")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "host": "smtp.example.com",
+                            "port": 587,
+                            "fromAddress": "books@example.com"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_email.status(), StatusCode::OK);
+        let email_json = body_json(patch_email).await;
+        assert_eq!(email_json["settings"]["host"], "smtp.example.com");
     }
 }
