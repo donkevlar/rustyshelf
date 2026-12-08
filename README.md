@@ -16,6 +16,9 @@
 
 # RustyShelf
 
+> [!WARNING]
+> **Work in Progress — Early Beta:** RustyShelf is under active development. **Expect lots of bugs**, missing edge cases, and breaking changes. Always back up your `absdatabase.sqlite` (or test against a copy) before running RustyShelf against an existing library.
+
 **RustyShelf** is a ground-up Rust re-implementation of **[Audiobookshelf Plus](https://github.com/donkevlar/audiobookshelf-plus)** — a self-hosted audiobook, podcast, and EPUB3 Read-Along server — engineered to **feel the same**, **perform faster with a fraction of the memory**, **preserve every security boundary**, and **migrate seamlessly from existing `absdatabase.sqlite` databases with zero data loss**.
 
 ---
