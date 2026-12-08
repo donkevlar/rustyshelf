@@ -33,6 +33,7 @@ impl AppState {
         let password_limiter = FailureRateLimiter::new(10, Duration::from_secs(900));
         let streams_root = config.metadata_path.join("streams");
         let (socket_layer, socket) = SocketAuthority::build(db.clone(), tokens.clone());
+        crate::logger::global_log_store().attach_socket(socket.clone());
 
         Ok((
             Self {

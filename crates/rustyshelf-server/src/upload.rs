@@ -3,7 +3,7 @@ use axum::extract::{Multipart, State};
 use axum::Json;
 use rustyshelf_core::AppError;
 use rustyshelf_scanner::path_safety::{to_posix_string, validate_upload_target};
-use rustyshelf_scanner::scan_book_library_folder;
+use rustyshelf_scanner::{scan_book_library_folder_with_progress, BookScanOptions};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
@@ -217,16 +217,27 @@ pub async fn handle_upload(
 
     // Scan folder so the uploaded item is immediately indexed in SQLite
     let scan_summary = if lib.media_type == "book" {
-        scan_book_library_folder(&state.db, &library_id, &folder_id, &folder_root)
-            .await
-            .ok()
-            .map(|r| {
-                json!({
-                    "added": r.added,
-                    "updated": r.updated,
-                    "skipped": r.skipped,
-                })
+        let scan_opts = BookScanOptions {
+            metadata_path: state.config.metadata_path.clone(),
+            force: false,
+        };
+        scan_book_library_folder_with_progress(
+            &state.db,
+            &library_id,
+            &folder_id,
+            &folder_root,
+            &scan_opts,
+            |_| {},
+        )
+        .await
+        .ok()
+        .map(|r| {
+            json!({
+                "added": r.added,
+                "updated": r.updated,
+                "skipped": r.skipped,
             })
+        })
     } else {
         None
     };

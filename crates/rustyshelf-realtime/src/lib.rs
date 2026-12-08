@@ -68,6 +68,14 @@ impl SocketAuthority {
                         );
                     }
                 });
+
+                socket.on("set_log_listener", move |s: SocketRef| async move {
+                    s.join("log_listeners");
+                });
+
+                socket.on("remove_log_listener", move |s: SocketRef| async move {
+                    s.leave("log_listeners");
+                });
             }
         });
 
@@ -102,6 +110,15 @@ impl SocketAuthority {
         let data = payload.clone();
         tokio::spawn(async move {
             let _ = io.to("authenticated").emit(ev, &data).await;
+        });
+    }
+
+    /// Broadcast a structured log entry to connected `/config/logs` viewers.
+    pub fn log_emitter(&self, entry: &Value) {
+        let io = self.io.clone();
+        let data = entry.clone();
+        tokio::spawn(async move {
+            let _ = io.to("log_listeners").emit("log", &data).await;
         });
     }
 }

@@ -22,6 +22,22 @@ fn decode_filter_value(encoded: &str) -> String {
 const VALID_LINKED_EPUB3_SQL: &str = "(COALESCE(json_valid(li.extraData), 0) = 1 AND COALESCE(json_extract(li.extraData, '$.epub3File.isEpub3'), 0) = 1 AND COALESCE(json_extract(li.extraData, '$.epub3File.hasMediaOverlays'), 0) = 1 AND COALESCE(json_extract(li.extraData, '$.epub3File.hasEmbeddedAudio'), 0) = 1)";
 const VALID_EBOOK_EPUB3_SQL: &str = "(COALESCE(json_valid(b.ebookFile), 0) = 1 AND COALESCE(json_extract(b.ebookFile, '$.hasMediaOverlays'), 0) = 1 AND COALESCE(json_extract(b.ebookFile, '$.hasEmbeddedAudio'), 0) = 1)";
 
+fn parse_ts_ms_val(raw: Option<String>) -> i64 {
+    let Some(s) = raw else {
+        return 0;
+    };
+    if let Ok(ms) = s.parse::<i64>() {
+        return ms;
+    }
+    chrono::DateTime::parse_from_rfc3339(&s)
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
+                .map(|ndt| ndt.and_utc().timestamp_millis())
+        })
+        .unwrap_or(0)
+}
+
 fn row_to_minified_book(r: &sqlx::sqlite::SqliteRow) -> Value {
     let extra = parse_json(r.try_get("extraData").ok(), json!({}));
     let ebook_file_raw: Option<String> = r.try_get("ebookFile").ok().flatten();
@@ -72,8 +88,8 @@ fn row_to_minified_book(r: &sqlx::sqlite::SqliteRow) -> Value {
         "isMissing": r.try_get::<i64, _>("isMissing").unwrap_or(0) != 0,
         "isInvalid": r.try_get::<i64, _>("isInvalid").unwrap_or(0) != 0,
         "mediaType": "book",
-        "addedAt": r.try_get::<Option<String>, _>("createdAt").ok().flatten(),
-        "updatedAt": r.try_get::<Option<String>, _>("updatedAt").ok().flatten(),
+        "addedAt": parse_ts_ms_val(r.try_get::<Option<String>, _>("createdAt").ok().flatten()),
+        "updatedAt": parse_ts_ms_val(r.try_get::<Option<String>, _>("updatedAt").ok().flatten()),
         "numFiles": r.try_get::<i64, _>("numFiles").unwrap_or(0),
         "size": r.try_get::<i64, _>("size").unwrap_or(0),
         "hasEpub3": has_epub3,
@@ -455,6 +471,56 @@ impl Database {
                         qb.push_bind(val);
                         qb.push(")))");
                     }
+                    "authors" => {
+                        qb.push(" AND EXISTS (SELECT 1 FROM bookAuthors ba WHERE ba.bookId = b.id AND ba.authorId = ");
+                        qb.push_bind(val);
+                        qb.push(")");
+                    }
+                    "series" => {
+                        qb.push(" AND EXISTS (SELECT 1 FROM bookSeries bs WHERE bs.bookId = b.id AND bs.seriesId = ");
+                        qb.push_bind(val);
+                        qb.push(")");
+                    }
+                    "narrators" => {
+                        qb.push(" AND (COALESCE(json_valid(b.narrators), 0) = 1 AND EXISTS (SELECT 1 FROM json_each(b.narrators) j WHERE LOWER(TRIM(j.value)) = LOWER(");
+                        qb.push_bind(val);
+                        qb.push(")))");
+                    }
+                    "languages" => {
+                        qb.push(" AND LOWER(TRIM(COALESCE(b.language, ''))) = LOWER(");
+                        qb.push_bind(val);
+                        qb.push(")");
+                    }
+                    "publishers" => {
+                        qb.push(" AND LOWER(TRIM(COALESCE(b.publisher, ''))) = LOWER(");
+                        qb.push_bind(val);
+                        qb.push(")");
+                    }
+                    "progress" => {
+                        match val.as_str() {
+                            "finished" => {
+                                qb.push(" AND EXISTS (SELECT 1 FROM mediaProgresses mp WHERE mp.userId = ");
+                                qb.push_bind(user.id.clone());
+                                qb.push(" AND mp.mediaItemId = li.id AND mp.isFinished = 1)");
+                            }
+                            "in-progress" => {
+                                qb.push(" AND EXISTS (SELECT 1 FROM mediaProgresses mp WHERE mp.userId = ");
+                                qb.push_bind(user.id.clone());
+                                qb.push(" AND mp.mediaItemId = li.id AND mp.isFinished = 0 AND mp.currentTime > 0)");
+                            }
+                            "not-started" => {
+                                qb.push(" AND NOT EXISTS (SELECT 1 FROM mediaProgresses mp WHERE mp.userId = ");
+                                qb.push_bind(user.id.clone());
+                                qb.push(" AND mp.mediaItemId = li.id AND (mp.isFinished = 1 OR mp.currentTime > 0))");
+                            }
+                            "not-finished" => {
+                                qb.push(" AND NOT EXISTS (SELECT 1 FROM mediaProgresses mp WHERE mp.userId = ");
+                                qb.push_bind(user.id.clone());
+                                qb.push(" AND mp.mediaItemId = li.id AND mp.isFinished = 1)");
+                            }
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -470,6 +536,16 @@ impl Database {
             )),
             "addedAt" => qb.push(format!(" ORDER BY li.createdAt {dir}")),
             "media.duration" => qb.push(format!(" ORDER BY COALESCE(b.duration, 0) {dir}")),
+            "size" => qb.push(format!(" ORDER BY COALESCE(li.size, 0) {dir}")),
+            "media.metadata.authorName" => qb.push(format!(
+                " ORDER BY COALESCE(li.authorNamesFirstLast, '') COLLATE NOCASE {dir}"
+            )),
+            "media.metadata.authorNameLF" => qb.push(format!(
+                " ORDER BY COALESCE(li.authorNamesLastFirst, '') COLLATE NOCASE {dir}"
+            )),
+            "media.metadata.publishedYear" => qb.push(format!(
+                " ORDER BY COALESCE(b.publishedYear, '') {dir}"
+            )),
             _ => qb.push(format!(
                 " ORDER BY COALESCE(b.titleIgnorePrefix, b.title) COLLATE NOCASE {dir}"
             )),

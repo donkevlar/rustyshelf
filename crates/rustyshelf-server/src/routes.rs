@@ -16,13 +16,14 @@ use rustyshelf_epub3::{
 };
 use rustyshelf_media::range::mime_from_path;
 use rustyshelf_media::{
-    extract_embedded_cover, serve_file_range, ActivePlaybackSession, AudioTrackEntry,
+    extract_embedded_cover, serve_file_range, ActivePlaybackSession, AudioToolTask, AudioTrackEntry,
 };
 use rustyshelf_notify::{fetch_audible_ratings_batch, fetch_audible_reviews};
 use rustyshelf_realtime::SocketIoLayer;
 use rustyshelf_scanner::path_safety::{to_posix_string, verify_canonical_containment};
 use rustyshelf_scanner::{
-    create_backup, list_backups, scan_book_library_folder, scan_epub3_folders,
+    create_backup, list_backups, scan_book_library_folder_with_progress, scan_epub3_folders,
+    BookScanOptions,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -246,6 +247,7 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         )
         .route("/tools/tasks", get(crate::audio_tools::list_tasks))
         .route("/tasks", get(crate::audio_tools::list_tasks))
+        .route("/logger-data", get(crate::logger::get_logger_data))
         .route("/podcasts", post(crate::podcasts::create_podcast_endpoint))
         .route(
             "/podcasts/feed",
@@ -307,6 +309,7 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
         .route("/hls/{stream_id}/{filename}", get(serve_hls_file))
         .route("/public/branding/icon", get(serve_branding_icon))
         .nest("/api", api_router)
+        .layer(axum::middleware::from_fn(http_request_logger))
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024));
 
     if state.config.allow_cors {
@@ -333,6 +336,39 @@ pub fn build_router(state: AppState, socket_layer: SocketIoLayer) -> Router {
 
 async fn ping() -> Json<Value> {
     Json(json!({ "success": true }))
+}
+
+async fn http_request_logger(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    let is_static_asset = path.starts_with("/_nuxt/")
+        || path.ends_with(".js")
+        || path.ends_with(".css")
+        || path.ends_with(".svg")
+        || path.ends_with(".png")
+        || path.ends_with(".ico")
+        || path.ends_with(".woff2");
+
+    if status >= 500 {
+        tracing::error!(%method, %path, status, elapsed_ms = format!("{elapsed_ms:.1}"), "HTTP request failed");
+    } else if status >= 400 && path != "/api/authorize" {
+        tracing::warn!(%method, %path, status, elapsed_ms = format!("{elapsed_ms:.1}"), "HTTP client error");
+    } else if !is_static_asset
+        && path != "/ping"
+        && path != "/healthcheck"
+        && !path.ends_with("/cover")
+    {
+        tracing::info!(%method, %path, status, elapsed_ms = format!("{elapsed_ms:.1}"), "HTTP request");
+    }
+    resp
 }
 
 async fn serve_spa_index(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -378,6 +414,7 @@ async fn default_server_settings_json(state: &AppState) -> Result<Value, AppErro
         obj.entry("bookshelfView").or_insert_with(|| json!(1));
         obj.entry("showAudibleRatings")
             .or_insert_with(|| json!(true));
+        obj.entry("logLevel").or_insert_with(|| json!(2));
     }
     Ok(ss)
 }
@@ -1076,7 +1113,11 @@ async fn get_library_items(
     if !user.can_access_library(&id) {
         return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
     }
-    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let limit = match q.limit {
+        Some(0) => 10_000,
+        Some(n) => n.clamp(1, 500),
+        None => 50,
+    };
     let page = q.page.unwrap_or(0).max(0);
     let offset = page * limit;
     let sort_desc = q
@@ -1115,7 +1156,11 @@ async fn get_library_authors(
     if !user.can_access_library(&id) {
         return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
     }
-    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let limit = match q.limit {
+        Some(0) => 10_000,
+        Some(n) => n.clamp(1, 500),
+        None => 50,
+    };
     let page = q.page.unwrap_or(0).max(0);
     let offset = page * limit;
 
@@ -1247,7 +1292,11 @@ async fn get_library_series(
     if !user.can_access_library(&id) {
         return Err(ApiError(AppError::Forbidden("Forbidden".to_string())));
     }
-    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let limit = match q.limit {
+        Some(0) => 10_000,
+        Some(n) => n.clamp(1, 500),
+        None => 50,
+    };
     let page = q.page.unwrap_or(0).max(0);
     let (results, total) = state
         .db
@@ -1673,41 +1722,189 @@ async fn serve_hls_file(
     serve_file_range(&path, &headers).await.map_err(ApiError)
 }
 
+#[derive(Deserialize, Default)]
+struct ScanLibraryQuery {
+    force: Option<String>,
+}
+
 async fn scan_library(
     State(state): State<AppState>,
     AdminUser(_): AdminUser,
     Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+    Query(query): Query<ScanLibraryQuery>,
+) -> Result<StatusCode, ApiError> {
     let lib = state
         .db
         .find_library_by_id(&id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("Library not found".to_string())))?;
 
-    let mut total_added = 0usize;
-    let mut total_skipped = 0usize;
-    for folder in &lib.folders {
-        let st = scan_book_library_folder(
-            &state.db,
-            &lib.id,
-            &folder.id,
-            std::path::Path::new(&folder.full_path),
-        )
-        .await?;
-        total_added += st.added;
-        total_skipped += st.skipped;
-    }
+    let force = query
+        .force
+        .as_deref()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
-    if let Ok(Some(updated_lib)) = state.db.find_library_by_id(&id).await {
-        if let Ok(val) = serde_json::to_value(updated_lib) {
-            state.socket.emitter("library_updated", &val);
+    let task_key = format!("library-scan:{id}");
+    let task = AudioToolTask {
+        id: uuid::Uuid::new_v4().to_string(),
+        action: "library-scan".to_string(),
+        title: format!("Scanning \"{}\"", lib.name),
+        description: format!("Scanning folders for library \"{}\"...", lib.name),
+        error: None,
+        show_success: true,
+        library_item_id: task_key.clone(),
+        data: json!({
+            "libraryId": lib.id,
+            "libraryName": lib.name,
+        }),
+        is_finished: false,
+        is_failed: false,
+        failed_message: None,
+        started_at: Utc::now().timestamp_millis(),
+        finished_at: None,
+    };
+
+    state.audio_tasks.start_task(task.clone())?;
+    state.socket.admin_emitter("task_started", &json!(task));
+    tracing::info!(
+        library_id = %lib.id,
+        library_name = %lib.name,
+        folders = lib.folders.len(),
+        force,
+        "Started background library scan task"
+    );
+
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut total_added = 0usize;
+        let mut total_updated = 0usize;
+        let mut total_skipped = 0usize;
+        let mut scan_error: Option<String> = None;
+
+        let opts = BookScanOptions {
+            metadata_path: bg_state.config.metadata_path.clone(),
+            force,
+        };
+
+        for folder in &lib.folders {
+            let fp = std::path::Path::new(&folder.full_path);
+            if !fp.exists() {
+                tracing::warn!(
+                    library = %lib.name,
+                    folder = %folder.full_path,
+                    "Skipping non-existent library folder during scan"
+                );
+                continue;
+            }
+            let lib_name = lib.name.clone();
+            let tk = task_key.clone();
+            let prog_state = bg_state.clone();
+            match scan_book_library_folder_with_progress(
+                &bg_state.db,
+                &lib.id,
+                &folder.id,
+                fp,
+                &opts,
+                |update| {
+                    if update.processed == 1
+                        || update.processed == update.total
+                        || update.processed % 5 == 0
+                    {
+                        let desc = format!(
+                            "Scanning \"{}\" ({}/{}) — {}",
+                            lib_name, update.processed, update.total, update.current_title
+                        );
+                        if let Some(updated_task) =
+                            prog_state.audio_tasks.update_description(&tk, desc)
+                        {
+                            prog_state
+                                .socket
+                                .admin_emitter("task_started", &json!(updated_task));
+                        }
+                    }
+                },
+            )
+            .await
+            {
+                Ok(st) => {
+                    total_added += st.added;
+                    total_updated += st.updated;
+                    total_skipped += st.skipped;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        library = %lib.name,
+                        folder = %folder.full_path,
+                        error = %e,
+                        "Folder scan failed"
+                    );
+                    scan_error = Some(e.to_string());
+                }
+            }
         }
-    }
 
-    Ok(Json(json!({
-        "added": total_added,
-        "skipped": total_skipped
-    })))
+        let epub3_folders: Vec<String> = lib
+            .settings
+            .get("epub3Folders")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| {
+                        x.as_str()
+                            .or_else(|| x.get("fullPath").and_then(|p| p.as_str()))
+                            .map(String::from)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !epub3_folders.is_empty() {
+            match scan_epub3_folders(&bg_state.db, &lib.id, &epub3_folders).await {
+                Ok(est) => {
+                    tracing::info!(
+                        library = %lib.name,
+                        discovered = est.discovered,
+                        linked = est.linked,
+                        unlinked = est.unlinked,
+                        invalid_skipped = est.invalid_skipped,
+                        "EPUB3 folder scan completed"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(library = %lib.name, error = %e, "EPUB3 folder scan failed");
+                }
+            }
+        }
+
+        let elapsed = started.elapsed().as_secs_f64();
+        let summary = format!(
+            "Scan complete: {total_added} added, {total_updated} updated, {total_skipped} unchanged ({elapsed:.1}s)"
+        );
+        tracing::info!(
+            library_id = %lib.id,
+            library_name = %lib.name,
+            added = total_added,
+            updated = total_updated,
+            skipped = total_skipped,
+            elapsed_s = format!("{elapsed:.2}"),
+            "Library scan finished"
+        );
+
+        if let Some(done) = bg_state
+            .audio_tasks
+            .finish_task(&task_key, Some(summary), scan_error)
+        {
+            bg_state.socket.admin_emitter("task_finished", &json!(done));
+        }
+        if let Ok(Some(updated_lib)) = bg_state.db.find_library_by_id(&lib.id).await {
+            if let Ok(val) = serde_json::to_value(updated_lib) {
+                bg_state.socket.emitter("library_updated", &val);
+            }
+        }
+    });
+
+    Ok(StatusCode::OK)
 }
 
 async fn get_backups(

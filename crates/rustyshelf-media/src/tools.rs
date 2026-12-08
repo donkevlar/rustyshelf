@@ -35,15 +35,25 @@ pub struct BookTagMetadata {
 #[serde(rename_all = "camelCase")]
 pub struct AudioToolTask {
     pub id: String,
-    pub action: String, // "encode-m4b" | "embed-metadata"
+    pub action: String, // "library-scan" | "encode-m4b" | "embed-metadata"
     pub title: String,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default = "default_true_val")]
+    pub show_success: bool,
     pub library_item_id: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
     pub is_finished: bool,
     pub is_failed: bool,
     pub failed_message: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+}
+
+fn default_true_val() -> bool {
+    true
 }
 
 /// Thread-safe registry for active/recent audio tool tasks (M4B merge, metadata embedding).
@@ -93,13 +103,28 @@ impl AudioTaskManager {
             .unwrap_or(false)
     }
 
-    pub fn finish_task(&self, library_item_id: &str, err: Option<String>) -> Option<AudioToolTask> {
-        let mut entry = self.tasks.get_mut(library_item_id)?;
+    pub fn update_description(&self, key: &str, description: String) -> Option<AudioToolTask> {
+        let mut entry = self.tasks.get_mut(key)?;
+        entry.description = description;
+        Some(entry.clone())
+    }
+
+    pub fn finish_task(
+        &self,
+        key: &str,
+        description: Option<String>,
+        err: Option<String>,
+    ) -> Option<AudioToolTask> {
+        let mut entry = self.tasks.get_mut(key)?;
         entry.is_finished = true;
         entry.finished_at = Some(chrono::Utc::now().timestamp_millis());
+        if let Some(desc) = description {
+            entry.description = desc;
+        }
         if let Some(msg) = err {
             entry.is_failed = true;
-            entry.failed_message = Some(msg);
+            entry.failed_message = Some(msg.clone());
+            entry.error = Some(msg);
         }
         Some(entry.clone())
     }
@@ -463,6 +488,9 @@ mod tests {
             title: "Encoding Dune".into(),
             description: "Merging tracks".into(),
             library_item_id: "item-1".into(),
+            error: None,
+            show_success: true,
+            data: serde_json::json!({ "libraryItemId": "item-1" }),
             is_finished: false,
             is_failed: false,
             failed_message: None,

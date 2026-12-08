@@ -1,6 +1,7 @@
 mod admin_api;
 mod audio_tools;
 mod feeds;
+mod logger;
 mod metadata_search;
 mod notifications;
 mod oidc;
@@ -17,6 +18,8 @@ use rustyshelf_db::migrate::{inspect_db, run_migration};
 use rustyshelf_db::Database;
 use std::path::PathBuf;
 use tracing::info;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(
@@ -63,11 +66,12 @@ enum MigrateAction {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rustyshelf=info,tower_http=info".into()),
-        )
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "rustyshelf=info,tower_http=info".into());
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(logger::WebLogLayer::new(logger::global_log_store()))
         .init();
 
     let cli = Cli::parse();
@@ -1167,5 +1171,178 @@ mod tests {
             "Expected Engine.IO handshake, got: {body}"
         );
         assert!(!body.contains("<html>SPA</html>"));
+    }
+
+    #[tokio::test]
+    async fn scans_books_with_covers_authors_series_tasks_and_logger_data() {
+        let (app, db, dir) = test_app().await;
+        let root_pash = rustyshelf_auth::hash_password("pass").unwrap();
+        let root = db
+            .create_user("root", None, &root_pash, "root")
+            .await
+            .unwrap();
+        let jwt_secret = db.get_or_init_jwt_secret().await.unwrap();
+        let tm = rustyshelf_auth::TokenManager::new(&jwt_secret);
+        let tok = tm.generate_access_token(&root.id, &root.username).unwrap();
+
+        let lib_root = dir.path().join("audiobooks");
+        let book_dir = lib_root
+            .join("Brandon Sanderson")
+            .join("Stormlight Archive")
+            .join("The Way of Kings");
+        std::fs::create_dir_all(&book_dir).unwrap();
+        std::fs::write(book_dir.join("part1.mp3"), b"FAKE_MP3_BYTES").unwrap();
+        std::fs::write(
+            book_dir.join("cover.jpg"),
+            b"\xFF\xD8\xFF\xE0FAKE_JPEG_COVER_BYTES",
+        )
+        .unwrap();
+        std::fs::write(
+            book_dir.join("metadata.json"),
+            json!({
+                "title": "The Way of Kings",
+                "authors": ["Brandon Sanderson"],
+                "narrators": ["Michael Kramer", "Kate Reading"],
+                "series": ["Stormlight Archive #1"],
+                "genres": ["Fantasy"],
+                "publishedYear": "2010"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let create_lib = app
+            .clone()
+            .oneshot(
+                Request::post("/api/libraries")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "Audiobooks",
+                            "mediaType": "book",
+                            "provider": "audible",
+                            "folders": [{ "fullPath": lib_root.to_string_lossy() }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_lib.status(), StatusCode::OK);
+        let lib_json = body_json(create_lib).await;
+        let lib_id = lib_json["id"].as_str().unwrap().to_string();
+        assert_eq!(lib_json["folders"].as_array().unwrap().len(), 1);
+
+        let scan_res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/libraries/{lib_id}/scan"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_res.status(), StatusCode::OK);
+
+        let mut finished = false;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let t_res = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/tasks")
+                        .header("authorization", format!("Bearer {tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let t_json = body_json(t_res).await;
+            if let Some(arr) = t_json["tasks"].as_array() {
+                if arr
+                    .iter()
+                    .any(|t| t["action"] == "library-scan" && t["isFinished"] == true)
+                {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished, "Expected library-scan task to complete");
+
+        let items_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/libraries/{lib_id}/items?limit=0"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(items_res.status(), StatusCode::OK);
+        let items_json = body_json(items_res).await;
+        assert_eq!(items_json["total"], 1);
+        let item = &items_json["results"][0];
+        let item_id = item["id"].as_str().unwrap();
+        assert!(item["media"]["coverPath"].as_str().is_some());
+        assert!(item["updatedAt"].is_i64());
+
+        let cover_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/items/{item_id}/cover"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cover_res.status(), StatusCode::OK);
+
+        let auth_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/libraries/{lib_id}/authors"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let auth_json = body_json(auth_res).await;
+        assert_eq!(auth_json["total"], 1);
+        assert_eq!(auth_json["results"][0]["name"], "Brandon Sanderson");
+        assert_eq!(auth_json["results"][0]["numBooks"], 1);
+
+        let series_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/libraries/{lib_id}/series"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let series_json = body_json(series_res).await;
+        assert_eq!(series_json["total"], 1);
+        assert_eq!(series_json["results"][0]["name"], "Stormlight Archive");
+
+        let log_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/logger-data")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_res.status(), StatusCode::OK);
+        let log_json = body_json(log_res).await;
+        assert!(log_json["currentDailyLogs"].is_array());
     }
 }

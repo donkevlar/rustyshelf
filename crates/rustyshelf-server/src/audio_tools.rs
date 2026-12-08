@@ -195,7 +195,10 @@ pub async fn start_encode_m4b(
         action: "encode-m4b".to_string(),
         title: format!("Encoding {}", meta.title),
         description: format!("Merging {} tracks into M4B", input_files.len()),
+        error: None,
+        show_success: true,
         library_item_id: id.clone(),
+        data: json!({ "libraryItemId": id }),
         is_finished: false,
         is_failed: false,
         failed_message: None,
@@ -235,13 +238,16 @@ pub async fn start_encode_m4b(
         match res {
             Ok(()) => {
                 info!(item_id = %id, output = %output_path.display(), "M4B merge completed");
-                if let Some(done) = bg_state.audio_tasks.finish_task(&id, None) {
+                if let Some(done) = bg_state.audio_tasks.finish_task(&id, None, None) {
                     bg_state.socket.admin_emitter("task_finished", &json!(done));
                 }
             }
             Err(e) => {
                 warn!(item_id = %id, error = %e, "M4B merge failed");
-                if let Some(done) = bg_state.audio_tasks.finish_task(&id, Some(e.to_string())) {
+                if let Some(done) = bg_state
+                    .audio_tasks
+                    .finish_task(&id, None, Some(e.to_string()))
+                {
                     bg_state.socket.admin_emitter("task_finished", &json!(done));
                 }
             }
@@ -307,7 +313,10 @@ pub async fn start_embed_metadata(
         action: "embed-metadata".to_string(),
         title: format!("Embedding metadata for {}", meta.title),
         description: format!("Updating {} audio file(s)", input_files.len()),
+        error: None,
+        show_success: true,
         library_item_id: id.clone(),
+        data: json!({ "libraryItemId": id }),
         is_finished: false,
         is_failed: false,
         failed_message: None,
@@ -359,7 +368,7 @@ pub async fn start_embed_metadata(
                 break;
             }
         }
-        if let Some(done) = bg_state.audio_tasks.finish_task(&id, last_err) {
+        if let Some(done) = bg_state.audio_tasks.finish_task(&id, None, last_err) {
             bg_state.socket.admin_emitter("task_finished", &json!(done));
         }
     });

@@ -2,7 +2,7 @@ use crate::notifications::spawn_notification_event;
 use crate::state::AppState;
 use chrono::{DateTime, Timelike, Utc};
 use cron::Schedule;
-use rustyshelf_scanner::{create_backup, scan_book_library_folder};
+use rustyshelf_scanner::{create_backup, scan_book_library_folder_with_progress, BookScanOptions};
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
@@ -108,8 +108,17 @@ pub fn start_cron_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
                             for folder in &lib.folders {
                                 let fp = Path::new(&folder.full_path);
                                 if fp.exists() {
-                                    let _ = scan_book_library_folder(
-                                        &state.db, &lib.id, &folder.id, fp,
+                                    let scan_opts = BookScanOptions {
+                                        metadata_path: state.config.metadata_path.clone(),
+                                        force: false,
+                                    };
+                                    let _ = scan_book_library_folder_with_progress(
+                                        &state.db,
+                                        &lib.id,
+                                        &folder.id,
+                                        fp,
+                                        &scan_opts,
+                                        |_| {},
                                     )
                                     .await;
                                 }
